@@ -39,7 +39,7 @@ The plugin adds a full in-host workflow instead of a one-off import script:
 
 ## How it works
 
-1. Save a GitHub token in the plugin settings.
+1. Save a GitHub token, or a GitHub App's credentials, in the plugin settings.
 2. Connect one or more GitHub repositories to Paperclip projects.
 3. Run a sync manually or let the scheduled job keep things up to date.
 
@@ -225,6 +225,14 @@ The plugin is designed to avoid persisting raw credentials in plugin state.
 - When the host cannot resolve a saved secret ref (a pre-`2026.831` host that rejected plugin secret refs, or a plugin config row that still holds a pre-`2026.831` bare secret id the host will not bind), GitHub Sync keeps company-scoped worker-local compatibility copies for GitHub tokens and Paperclip board-access tokens in `${PAPERCLIP_HOME:-~/.paperclip}/plugins/github-sync/config.json`. On `2026.831` the settings page detects bare-id refs and re-mirrors them as bindings on the next visit; reconnect board access once after upgrading if sync still cannot authenticate Paperclip label or issue REST calls.
 - On authenticated Paperclip deployments, sync is blocked until the relevant company has connected Paperclip board access. On local trusted deployments, board access setup remains visible so operators can configure it for host API paths that still require board credentials, but missing board access does not by itself block sync preflight.
 - KPI API route requests must include `Authorization: Bearer <PAPERCLIP_API_KEY>` from an agent run; the Paperclip host authenticates the token and supplies the agent company before the worker records any metric event.
+
+### Authenticating as a GitHub App
+
+A company can act on GitHub as a GitHub App instead of a person. In **GitHub access**, choose **GitHub App**, enter the App ID and paste the App's private key (`.pem`). The settings page checks the credentials against GitHub, picks the App installation (the only one, or the one on the account that owns the company's mapped repositories), stores the private key as a company secret named `github_sync_app_key_<company id>`, and mirrors it into plugin config as `githubAppPrivateKeyRefs` next to `githubAppsByCompanyId` (App ID, installation ID, slug).
+
+The worker then signs a short-lived App JWT with that key and exchanges it for an installation access token, which it caches and renews about five minutes before its one-hour expiry. Sync, every agent tool and branch publication use that token, so comments, labels, reviews and pull requests are attributed to the App's bot account (`<slug>[bot]`). App authentication takes precedence over a saved token for that company; saving a token again switches the company back to token authentication. Other companies on the same instance are unaffected.
+
+The App needs the repository permissions for what the company does: at least Metadata (read), Contents (read), Issues and Pull requests (read and write); Checks (read and write) for check runs; Contents (write) only if agents publish branches. `assign_to_current_user` is not available in App mode, because GitHub does not let an App assign issues to itself.
 
 #### Sharing the token with Paperclip's own GitHub features
 

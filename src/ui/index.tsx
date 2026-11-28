@@ -398,6 +398,82 @@ interface TokenValidationResult {
   login: string;
 }
 
+interface GitHubAppInstallationOption {
+  id: number;
+  account: string;
+  accountType: string;
+  repositorySelection: string;
+}
+
+interface GitHubAppValidationResult {
+  appId: string;
+  slug: string;
+  name: string;
+  login: string;
+  installations: GitHubAppInstallationOption[];
+}
+
+/**
+ * Picks the App installation this company should use: the only one, or the one whose account owns
+ * the company's first mapped repository.
+ */
+export function selectGitHubAppInstallation(
+  installations: GitHubAppInstallationOption[],
+  mappings: Array<{ repositoryUrl?: string }>
+): GitHubAppInstallationOption {
+  if (installations.length === 0) {
+    throw new Error('This GitHub App is not installed on any account yet. Install it on the organization first.');
+  }
+
+  if (installations.length === 1) {
+    return installations[0];
+  }
+
+  const owners = mappings
+    .map((mapping) => parseRepositoryReference(mapping.repositoryUrl ?? '')?.owner.toLowerCase())
+    .filter((owner): owner is string => Boolean(owner));
+  const match = installations.find((installation) => owners.includes(installation.account.toLowerCase()));
+  if (match) {
+    return match;
+  }
+
+  throw new Error(
+    `This GitHub App is installed on ${installations.map((installation) => installation.account).join(', ')}. `
+    + 'Add a repository mapping for the account this company should use, then save the App again.'
+  );
+}
+
+function GitHubAuthModeSwitch(props: {
+  mode: 'token' | 'app';
+  disabled: boolean;
+  onChange: (mode: 'token' | 'app') => void;
+}) {
+  return (
+    <div className="ghsync__button-row" role="radiogroup" aria-label="GitHub authentication">
+      <button
+        type="button"
+        role="radio"
+        aria-checked={props.mode === 'token'}
+        className={getPluginActionClassName({ variant: props.mode === 'token' ? 'primary' : 'secondary' })}
+        disabled={props.disabled}
+        onClick={() => props.onChange('token')}
+      >
+        Personal token
+      </button>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={props.mode === 'app'}
+        className={getPluginActionClassName({ variant: props.mode === 'app' ? 'primary' : 'secondary' })}
+        disabled={props.disabled}
+        onClick={() => props.onChange('app')}
+      >
+        GitHub App
+      </button>
+    </div>
+  );
+}
+
 interface CliAuthChallengeResponse {
   token?: string;
   boardApiToken?: string;
@@ -11236,6 +11312,7 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
   const updateBoardAccess = usePluginAction('settings.updateBoardAccess');
   const validateToken = usePluginAction('settings.validateToken');
   const ensureGitHubTokenAvailable = usePluginAction('settings.ensureGitHubTokenAvailable');
+  const validateGitHubApp = usePluginAction('settings.validateGitHubApp');
   const runSyncNow = usePluginAction('sync.runNow');
   const cancelSync = usePluginAction('sync.cancel');
   const [form, setForm] = useState<GitHubSyncSettings>(EMPTY_SETTINGS);
@@ -11252,6 +11329,9 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
   const [validatedLogin, setValidatedLogin] = useState<string | null>(null);
   const [boardAccessIdentity, setBoardAccessIdentity] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
+  const [githubAuthMode, setGitHubAuthMode] = useState<'token' | 'app'>('token');
+  const [githubAppIdDraft, setGitHubAppIdDraft] = useState('');
+  const [githubAppPrivateKeyDraft, setGitHubAppPrivateKeyDraft] = useState('');
   const [showSavedTokenHint, setShowSavedTokenHint] = useState(false);
   const [showTokenEditor, setShowTokenEditor] = useState(false);
   const [exposeTokenAsHostSecret, setExposeTokenAsHostSecret] = useState(false);
@@ -11779,6 +11859,13 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
     ? 'Settings are temporarily locked while a sync is running to avoid overwriting local edits.'
     : null;
   const syncStatus = getSyncStatus(displaySyncState, runningSync, syncUnlocked);
+  const canSaveGitHubApp =
+    hasCompanyContext &&
+    !settingsMutationsLocked &&
+    !submittingToken &&
+    !showInitialLoadingState &&
+    githubAppIdDraft.trim().length > 0 &&
+    githubAppPrivateKeyDraft.trim().length > 0;
   const canSaveToken =
     hasCompanyContext &&
     !settingsMutationsLocked &&
@@ -12100,6 +12187,13 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
       await patchPluginConfig(pluginId, companyId, {
         githubTokenRefs: {
           [companyId]: secret.id
+        },
+        // A saved token replaces GitHub App authentication for this company.
+        githubAppsByCompanyId: {
+          [companyId]: null
+        },
+        githubAppPrivateKeyRefs: {
+          [companyId]: null
         }
       });
       await saveRegistration({
@@ -12188,6 +12282,94 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
       toast({
         title: 'GitHub token could not be saved',
         body: getActionErrorMessage(error, 'Paperclip could not save the validated token.'),
+        tone: 'error'
+      });
+    } finally {
+      setSubmittingToken(false);
+    }
+  }
+
+  async function handleSaveGitHubApp(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSubmittingToken(true);
+
+    try {
+      const companyId = hostContext.companyId;
+      if (!companyId) {
+        throw new Error('Company context is required to save the GitHub App.');
+      }
+
+      const appId = githubAppIdDraft.trim();
+      const privateKey = githubAppPrivateKeyDraft.trim();
+      if (!appId || !privateKey) {
+        throw new Error('Enter the App ID and paste the App private key.');
+      }
+
+      let app: GitHubAppValidationResult;
+      try {
+        app = await validateGitHubApp({ appId, privateKey }) as GitHubAppValidationResult;
+      } catch (error) {
+        setValidatedLogin(null);
+        toast({
+          title: 'GitHub App credentials invalid',
+          body: getActionErrorMessage(error, 'GitHub rejected these App credentials.'),
+          tone: 'error'
+        });
+        return;
+      }
+
+      const installation = selectGitHubAppInstallation(app.installations, form.mappings);
+      const pluginId = await resolveCurrentPluginId(pluginIdFromLocation);
+      if (!pluginId) {
+        throw new Error('Plugin id is required to save the GitHub App.');
+      }
+
+      const secretName = `github_sync_app_key_${companyId.replace(/[^a-z0-9]+/gi, '_').toLowerCase()}`;
+      const secret = await resolveOrCreateCompanySecret(companyId, secretName, privateKey);
+
+      await patchPluginConfig(pluginId, companyId, {
+        githubAppsByCompanyId: {
+          [companyId]: {
+            appId: app.appId,
+            installationId: installation.id,
+            slug: app.slug
+          }
+        },
+        githubAppPrivateKeyRefs: {
+          [companyId]: secret.id
+        }
+      });
+      await saveRegistration({
+        companyId,
+        githubTokenLogin: app.login
+      });
+
+      setForm((current) => ({
+        ...current,
+        githubTokenConfigured: true
+      }));
+      setShowSavedTokenHint(true);
+      setShowTokenEditor(false);
+      setTokenStatusOverride('valid');
+      setValidatedLogin(app.login);
+      setGitHubAppIdDraft('');
+      setGitHubAppPrivateKeyDraft('');
+      toast({
+        title: `Authenticated as ${app.login}`,
+        body: `GitHub App ${app.name} saved, using its installation on ${installation.account}.`,
+        tone: 'success'
+      });
+      notifyGitHubSyncSettingsChanged();
+
+      try {
+        await settings.refresh();
+      } catch {
+        return;
+      }
+    } catch (error) {
+      toast({
+        title: 'GitHub App could not be saved',
+        body: getActionErrorMessage(error, 'Paperclip could not save the GitHub App credentials.'),
         tone: 'error'
       });
     } finally {
@@ -12564,8 +12746,86 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
                 </div>
                 <span className="ghsync__badge ghsync__badge--neutral">Read only</span>
               </div>
+            ) : showTokenForm && githubAuthMode === 'app' ? (
+              <form className="ghsync__stack" onSubmit={handleSaveGitHubApp}>
+                <GitHubAuthModeSwitch
+                  mode={githubAuthMode}
+                  disabled={settingsMutationsLocked}
+                  onChange={setGitHubAuthMode}
+                />
+                <div className="ghsync__field">
+                  <label htmlFor="github-app-id">App ID</label>
+                  <input
+                    id="github-app-id"
+                    className="ghsync__input"
+                    type="text"
+                    inputMode="numeric"
+                    value={githubAppIdDraft}
+                    disabled={settingsMutationsLocked}
+                    onChange={(event) => {
+                      setGitHubAppIdDraft(event.currentTarget.value);
+                    }}
+                    placeholder="123456"
+                    autoComplete="off"
+                  />
+                </div>
+                <div className="ghsync__field">
+                  <label htmlFor="github-app-private-key">Private key</label>
+                  <textarea
+                    id="github-app-private-key"
+                    className="ghsync__input"
+                    rows={6}
+                    value={githubAppPrivateKeyDraft}
+                    disabled={settingsMutationsLocked}
+                    onChange={(event) => {
+                      setGitHubAppPrivateKeyDraft(event.currentTarget.value);
+                    }}
+                    placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <span>
+                    The key is stored as a company secret. GitHub Sync and its agent tools then act on GitHub as the App's bot account.
+                  </span>
+                </div>
+                <div className="ghsync__actions">
+                  <div className="ghsync__button-row">
+                    {hasSavedToken ? (
+                      <button
+                        type="button"
+                        className={getPluginActionClassName({ variant: 'secondary' })}
+                        disabled={settingsMutationsLocked}
+                        onClick={() => {
+                          setShowTokenEditor(false);
+                          setGitHubAppIdDraft('');
+                          setGitHubAppPrivateKeyDraft('');
+                          setTokenStatusOverride('valid');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    ) : null}
+                    <button
+                      type="submit"
+                      className={getPluginActionClassName({ variant: 'primary' })}
+                      disabled={!canSaveGitHubApp}
+                    >
+                      <LoadingButtonContent
+                        busy={submittingToken}
+                        label="Save GitHub App"
+                        busyLabel="Saving…"
+                      />
+                    </button>
+                  </div>
+                </div>
+              </form>
             ) : showTokenForm ? (
               <form className="ghsync__stack" onSubmit={handleSaveToken}>
+                <GitHubAuthModeSwitch
+                  mode={githubAuthMode}
+                  disabled={settingsMutationsLocked}
+                  onChange={setGitHubAuthMode}
+                />
                 <div className="ghsync__field">
                   <label htmlFor="github-token">GitHub token</label>
                   <input
@@ -12652,7 +12912,7 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
                     setTokenStatusOverride('valid');
                   }}
                 >
-                  Replace token
+                  Replace credentials
                 </button>
               </div>
             )}

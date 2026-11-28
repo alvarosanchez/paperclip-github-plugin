@@ -1299,13 +1299,14 @@ async function createGitHubAgentToolHarness(options: {
   repositoryUrl?: string;
   includeMapping?: boolean;
   workspacePath?: string;
+  config?: Record<string, unknown>;
 } = {}) {
   const repositoryUrl = options.repositoryUrl ?? 'https://github.com/paperclipai/example-repo';
   const includeMapping = options.includeMapping ?? true;
   const workspacePath = options.workspacePath ?? '/tmp/paperclip-github-plugin-example-repo/.paperclip/worktrees/issue-worktree';
   const harness = createTestHarness({
     manifest,
-    config: {
+    config: options.config ?? {
       githubToken: TEST_GITHUB_TOKEN
     }
   });
@@ -31880,4 +31881,163 @@ test('the unblock budget is only reset by a real transition into blocked', async
     currentStatus: 'in_review', nextStatus: 'in_progress',
     currentExternalStateHash: 'state-b', previousHash: 'state-a'
   }), 'state-a');
+});
+
+
+test('agent tools authenticate as the GitHub App installation when the company has App credentials', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const harness = await createGitHubAgentToolHarness({
+    config: {
+      githubToken: TEST_GITHUB_TOKEN,
+      githubAppsByCompanyId: {
+        'company-1': { appId: '5956191', installationId: 186575759, slug: 'cliponaut' }
+      },
+      githubAppPrivateKeyRefs: {
+        'company-1': { type: 'secret_ref', secretId: 'app-key-ref' }
+      }
+    }
+  });
+  const originalFetch = globalThis.fetch;
+  const originalResolve = harness.ctx.secrets.resolve.bind(harness.ctx.secrets);
+  const importedIssue = await harness.ctx.issues.create({
+    companyId: 'company-1',
+    projectId: 'project-1',
+    title: 'App identity',
+    description: 'Body.\n\n<!-- paperclip-github-plugin-imported-from: https://github.com/paperclipai/example-repo/issues/41 -->'
+  });
+  const resolvedRefs: string[] = [];
+  let tokenRequests = 0;
+  const issueAuthorizations: string[] = [];
+
+  harness.ctx.secrets.resolve = async (binding) => {
+    resolvedRefs.push((binding as { secretId: string }).secretId);
+    return privateKeyPem;
+  };
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      tokenRequests += 1;
+      assert.equal(init?.method, 'POST');
+      assert.match(String(headers.get('authorization')), /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/41') {
+      issueAuthorizations.push(String(headers.get('authorization')));
+      return jsonResponse({
+        id: 4101,
+        number: 41,
+        title: 'App identity',
+        body: 'Body.',
+        html_url: 'https://github.com/paperclipai/example-repo/issues/41',
+        state: 'open',
+        comments: 0,
+        user: { login: 'octocat', type: 'User' },
+        author_association: 'COLLABORATOR',
+        assignees: [],
+        labels: [],
+        milestone: null
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/41/comments') {
+      issueAuthorizations.push(String(headers.get('authorization')));
+      return jsonResponse([]);
+    }
+    if (url.pathname === '/graphql') {
+      issueAuthorizations.push(String(headers.get('authorization')));
+      return graphqlResponse({ repository: { issue: { number: 41, state: 'OPEN', stateReason: null, timelineItems: { nodes: [] } } } });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await harness.executeTool('get_issue', {
+        paperclipIssueId: importedIssue.id
+      }, { companyId: 'company-1', projectId: 'project-1' });
+      assert.ok(!result.error, result.error);
+    }
+
+    assert.equal(tokenRequests, 1, 'the installation token is cached between tool calls');
+    assert.ok(resolvedRefs.includes('app-key-ref'));
+    assert.ok(issueAuthorizations.length > 0);
+    for (const authorization of issueAuthorizations) {
+      assert.match(authorization, /ghs_installation_token/);
+      assert.doesNotMatch(authorization, new RegExp(TEST_GITHUB_TOKEN));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    harness.ctx.secrets.resolve = originalResolve;
+  }
+});
+
+test('settings.registration reports GitHub App credentials as configured GitHub access', async () => {
+  const harness = createTestHarness({
+    manifest,
+    config: {
+      githubAppsByCompanyId: {
+        'company-1': { appId: '5956191', installationId: 186575759 }
+      },
+      githubAppPrivateKeyRefs: {
+        'company-1': 'app-key-ref'
+      }
+    }
+  });
+  await plugin.definition.setup(harness.ctx);
+  harness.ctx.secrets.resolve = async () => {
+    throw new Error('settings data must not resolve the App key');
+  };
+
+  const companyResult = await harness.getData<{ githubTokenConfigured?: boolean }>('settings.registration', {
+    companyId: 'company-1'
+  });
+  const otherCompanyResult = await harness.getData<{ githubTokenConfigured?: boolean }>('settings.registration', {
+    companyId: 'company-2'
+  });
+
+  assert.equal(companyResult.githubTokenConfigured, true);
+  assert.equal(otherCompanyResult.githubTokenConfigured, false);
+});
+
+test('mergePluginConfig sets and removes GitHub App credentials per company', () => {
+  const withApp = mergePluginConfig(
+    {
+      githubTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'token-ref' } }
+    },
+    {
+      githubAppsByCompanyId: {
+        'company-1': { appId: '5956191', installationId: 186575759, slug: 'cliponaut' },
+        'company-2': { appId: '42', installationId: 7 }
+      },
+      githubAppPrivateKeyRefs: { 'company-1': 'key-ref-1', 'company-2': 'key-ref-2' }
+    }
+  );
+
+  assert.deepEqual(withApp.githubAppsByCompanyId, {
+    'company-1': { appId: '5956191', installationId: 186575759, slug: 'cliponaut' },
+    'company-2': { appId: '42', installationId: 7 }
+  });
+  assert.deepEqual(withApp.githubAppPrivateKeyRefs, {
+    'company-1': { type: 'secret_ref', secretId: 'key-ref-1' },
+    'company-2': { type: 'secret_ref', secretId: 'key-ref-2' }
+  });
+  assert.deepEqual(withApp.githubTokenRefs, { 'company-1': { type: 'secret_ref', secretId: 'token-ref' } });
+
+  const withoutCompanyOneApp = mergePluginConfig(withApp, {
+    githubTokenRefs: { 'company-1': 'token-ref-2' },
+    githubAppsByCompanyId: { 'company-1': null },
+    githubAppPrivateKeyRefs: { 'company-1': null }
+  });
+
+  assert.deepEqual(withoutCompanyOneApp.githubAppsByCompanyId, {
+    'company-2': { appId: '42', installationId: 7 }
+  });
+  assert.deepEqual(withoutCompanyOneApp.githubAppPrivateKeyRefs, {
+    'company-2': { type: 'secret_ref', secretId: 'key-ref-2' }
+  });
+
+  const unrelatedPatch = mergePluginConfig(withoutCompanyOneApp, { paperclipApiBaseUrl: 'https://paperclip.example.com/x' });
+  assert.deepEqual(unrelatedPatch.githubAppsByCompanyId, withoutCompanyOneApp.githubAppsByCompanyId);
 });
