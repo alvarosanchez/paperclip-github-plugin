@@ -3739,3 +3739,56 @@ test('memory tools share notes across agents of a company and keep companies apa
   const remaining = await harness.executeTool('recall_memories', { repository: 'paperclipai/example-repo' }, agentA);
   assert.equal(remaining.content, '- [company] Review style: Be brief.');
 });
+
+test('get_pull_request returns the pull request labels', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/graphql') {
+      return graphqlResponse({
+        repository: {
+          pullRequest: {
+            number: 7,
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'CLEAN',
+            reviewDecision: null,
+            reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            commits: { nodes: [] }
+          }
+        }
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7') {
+      return jsonResponse({
+        number: 7,
+        title: 'Fix the importer',
+        body: 'Existing PR description.',
+        html_url: 'https://github.com/paperclipai/example-repo/pull/7',
+        state: 'open',
+        draft: false,
+        merged: false,
+        mergeable: true,
+        mergeable_state: 'clean',
+        node_id: 'PR_node',
+        user: { login: 'octocat' },
+        labels: [{ name: 'risk-tier: T1' }, { name: 'type: bug' }],
+        head: { ref: 'feature/fix-importer', sha: 'abc123' },
+        base: { ref: 'main' }
+      });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  try {
+    const result = await harness.executeTool('get_pull_request', {
+      repository: 'https://github.com/paperclipai/example-repo',
+      pullRequestNumber: 7
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.ok(!result.error, result.error);
+    const data = result.data as { pullRequest: { labels: string[]; headSha: string } };
+    assert.deepEqual(data.pullRequest.labels, ['risk-tier: T1', 'type: bug']);
+    assert.equal(data.pullRequest.headSha, 'abc123');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

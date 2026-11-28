@@ -4628,6 +4628,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
             headSha: response.data.head.sha,
             baseRefName: response.data.base.ref,
             authorLogin: response.data.user?.login ?? undefined,
+            labels: (response.data.labels ?? []).map((label) => label.name).filter(Boolean),
             requestedReviewers: (response.data.requested_reviewers ?? []).map((reviewer) => reviewer?.login ?? '').filter(Boolean),
             requestedTeams: (response.data.requested_teams ?? []).map((team) => team?.slug ?? '').filter(Boolean),
             ciState: snapshot.ciState,
