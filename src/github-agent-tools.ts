@@ -893,6 +893,92 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
+    name: 'remember_memory',
+    displayName: 'Remember',
+    description: 'Save a short note to the company memory that every agent shares, such as a repository convention, a known flaky test, or a reviewer preference. Saving the same repository and topic again replaces the note. Keep notes factual and specific; never store secrets or personal data.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['topic', 'content'],
+      properties: {
+        repository: {
+          type: 'string',
+          description: 'GitHub repository as owner/repo the note applies to. Omit for a company-wide note.'
+        },
+        topic: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description: 'Short title that identifies the note, such as "flaky test: HttpClientSpec".'
+        },
+        content: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 2000,
+          description: 'The note itself.'
+        },
+        tags: {
+          type: 'array',
+          maxItems: 10,
+          items: { type: 'string' },
+          description: 'Optional tags, such as "review", "triage" or "ci".'
+        }
+      }
+    }
+  },
+  {
+    name: 'recall_memories',
+    displayName: 'Recall',
+    description: 'Look up notes in the shared company memory. Returns notes for the repository plus company-wide notes, best matches first. Call it before starting work on a repository, with a few keywords.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Keywords matched against note topics, tags and content. Omit to get the most recent notes.'
+        },
+        repository: {
+          type: 'string',
+          description: 'GitHub repository as owner/repo. Company-wide notes are always included.'
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Only return notes with at least one of these tags.'
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 25,
+          description: 'Maximum number of notes. Defaults to 10.'
+        }
+      }
+    }
+  },
+  {
+    name: 'forget_memory',
+    displayName: 'Forget',
+    description: 'Remove a note from the shared company memory when it is wrong or no longer true.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['topic'],
+      properties: {
+        repository: {
+          type: 'string',
+          description: 'Repository of the note as owner/repo. Omit for a company-wide note.'
+        },
+        topic: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description: 'Topic of the note to remove.'
+        }
+      }
+    }
+  },
+  {
     name: 'get_issue_interaction_summary',
     displayName: 'Get Issue Interaction Summary',
     description: 'Return a deterministic, sanitized interaction summary for one Paperclip issue over a maximum 30-day [from,to) UTC range.',

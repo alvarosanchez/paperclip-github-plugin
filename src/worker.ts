@@ -14,6 +14,7 @@ import {
   type Issue,
   type IssueComment,
   type PluginApiRequestInput,
+  type PluginEntityRecord,
   type PluginApiResponse,
   type PluginPerformActionContext,
   type PluginWebhookInput,
@@ -38,6 +39,18 @@ import {
   type GitHubEventRoute,
   type GitHubEventSubject
 } from './github-webhooks.ts';
+import {
+  AGENT_MEMORY_ANY_REPOSITORY,
+  AGENT_MEMORY_ENTITY_TYPE,
+  AGENT_MEMORY_MAX_ENTRIES_PER_COMPANY,
+  buildAgentMemoryEntry,
+  getAgentMemoryKey,
+  normalizeAgentMemoryRepository,
+  normalizeAgentMemoryTopic,
+  readAgentMemoryEntry,
+  recallAgentMemories,
+  type AgentMemoryEntry
+} from './agent-memory.ts';
 import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import {
   describeGitHubApp,
@@ -23923,6 +23936,29 @@ function resolveTrustedWorkspacePath(workspacePath: string, workspaceRelativePat
   return candidate;
 }
 
+/**
+ * Lists the company's memory records. The host may ignore scope filters, so callers still check
+ * the company id stored in each record through readAgentMemoryEntry.
+ */
+async function listAgentMemoryRecords(ctx: PluginSetupContext, companyId: string): Promise<PluginEntityRecord[]> {
+  const records: PluginEntityRecord[] = [];
+  const pageSize = 500;
+  for (let offset = 0; offset < AGENT_MEMORY_MAX_ENTRIES_PER_COMPANY * 4; offset += pageSize) {
+    const page = await ctx.entities.list({
+      entityType: AGENT_MEMORY_ENTITY_TYPE,
+      scopeKind: 'company',
+      scopeId: companyId,
+      limit: pageSize,
+      offset
+    });
+    records.push(...page.filter((record) => record.entityType === AGENT_MEMORY_ENTITY_TYPE));
+    if (page.length < pageSize) {
+      break;
+    }
+  }
+  return records;
+}
+
 function registerGitHubAgentTools(ctx: PluginSetupContext): void {
   async function createAgentToolOctokit(
     runCtx: ToolRunContext,
@@ -25491,6 +25527,88 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         `Linked Paperclip issue ${paperclipIssueId} to GitHub ${itemLabel}.`,
         linkResult
       );
+    })
+  );
+
+  ctx.tools.register(
+    'remember_memory',
+    getGitHubAgentToolDeclaration('remember_memory'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const agentId = normalizeOptionalToolString((runCtx as unknown as Record<string, unknown>).agentId);
+      const entry = buildAgentMemoryEntry(runCtx.companyId, input, agentId ? { agentId } : {});
+      const key = getAgentMemoryKey(entry.repository, entry.topic);
+      const existing = await listAgentMemoryRecords(ctx, runCtx.companyId);
+      const replacing = existing.some((record) => record.externalId === key && readAgentMemoryEntry(record.data, runCtx.companyId));
+      const liveCount = existing.filter((record) => readAgentMemoryEntry(record.data, runCtx.companyId)).length;
+      if (!replacing && liveCount >= AGENT_MEMORY_MAX_ENTRIES_PER_COMPANY) {
+        throw new Error(`The company memory is full (${AGENT_MEMORY_MAX_ENTRIES_PER_COMPANY} notes). Forget outdated notes first.`);
+      }
+      await ctx.entities.upsert({
+        entityType: AGENT_MEMORY_ENTITY_TYPE,
+        scopeKind: 'company',
+        scopeId: runCtx.companyId,
+        externalId: key,
+        title: entry.topic,
+        status: 'active',
+        data: entry as unknown as Record<string, unknown>
+      });
+
+      return buildToolSuccessResult(
+        `${replacing ? 'Updated' : 'Saved'} the note "${entry.topic}"${entry.repository === AGENT_MEMORY_ANY_REPOSITORY ? ' for the whole company' : ` for ${entry.repository}`}.`,
+        { note: entry, replaced: replacing }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'recall_memories',
+    getGitHubAgentToolDeclaration('recall_memories'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const entries = (await listAgentMemoryRecords(ctx, runCtx.companyId))
+        .map((record) => readAgentMemoryEntry(record.data, runCtx.companyId))
+        .filter((entry): entry is AgentMemoryEntry => entry !== undefined);
+      const notes = recallAgentMemories(entries, {
+        query: normalizeOptionalToolString(input.query),
+        repository: normalizeOptionalToolString(input.repository),
+        tags: normalizeToolStringArray(input.tags),
+        limit: normalizeToolPositiveInteger(input.limit)
+      });
+
+      return buildToolSuccessResult(
+        notes.length === 0
+          ? 'No matching notes in the company memory.'
+          : notes.map((note) => `- [${note.repository === AGENT_MEMORY_ANY_REPOSITORY ? 'company' : note.repository}] ${note.topic}: ${note.content}`).join('\n'),
+        { notes: notes.map(({ companyId: _companyId, ...note }) => note) }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'forget_memory',
+    getGitHubAgentToolDeclaration('forget_memory'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const repository = normalizeAgentMemoryRepository(input.repository);
+      const topic = normalizeAgentMemoryTopic(input.topic);
+      const key = getAgentMemoryKey(repository, topic);
+      const record = (await listAgentMemoryRecords(ctx, runCtx.companyId))
+        .find((entry) => entry.externalId === key && readAgentMemoryEntry(entry.data, runCtx.companyId));
+      if (!record) {
+        return buildToolSuccessResult(`There is no note "${topic}" to forget.`, { forgotten: false });
+      }
+      await ctx.entities.upsert({
+        entityType: AGENT_MEMORY_ENTITY_TYPE,
+        scopeKind: 'company',
+        scopeId: runCtx.companyId,
+        externalId: key,
+        title: topic,
+        status: 'forgotten',
+        data: { ...record.data, forgotten: true, updatedAt: new Date().toISOString() }
+      });
+
+      return buildToolSuccessResult(`Forgot the note "${topic}".`, { forgotten: true });
     })
   );
 
