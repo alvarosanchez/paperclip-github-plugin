@@ -2,7 +2,7 @@ import type { PluginToolDeclaration } from '@paperclipai/plugin-sdk';
 
 const repositoryProperty = {
   type: 'string',
-  description: 'GitHub repository as owner/repo or https://github.com/owner/repo. Omit when the current Paperclip project has exactly one mapped repository.'
+  description: 'GitHub repository as owner/repo or https://github.com/owner/repo.'
 } as const;
 
 const organizationProperty = {
@@ -10,15 +10,7 @@ const organizationProperty = {
   description: 'GitHub organization login that owns the Projects.'
 } as const;
 
-const paperclipIssueIdProperty = {
-  type: 'string',
-  description: 'Paperclip issue id used to infer the linked GitHub issue and repository when available.'
-} as const;
 
-const followThroughAssigneeAgentIdProperty = {
-  type: ['string', 'null'],
-  description: 'Optional durable Paperclip agent owner for actionable follow-through on this linked pull request. The agent must belong to the authenticated company. Pass null to clear an existing owner.'
-} as const;
 
 const issueNumberProperty = {
   type: 'integer',
@@ -49,23 +41,17 @@ const llmModelProperty = {
 } as const;
 
 const issueTargetSchema = {
-  anyOf: [
+  allOf: [
     {
-      required: ['paperclipIssueId']
-    },
-    {
-      required: ['issueNumber']
+      required: ['repository', 'issueNumber']
     }
   ]
 } as const;
 
 const pullRequestTargetSchema = {
-  anyOf: [
+  allOf: [
     {
-      required: ['paperclipIssueId']
-    },
-    {
-      required: ['pullRequestNumber']
+      required: ['repository', 'pullRequestNumber']
     }
   ]
 } as const;
@@ -95,7 +81,7 @@ const checkRunUpdateProperties = {
   },
   detailsUrl: {
     type: 'string',
-    description: 'Optional link shown as the check details, such as the Paperclip issue.'
+    description: 'Optional link shown as the check details.'
   },
   externalId: {
     type: 'string',
@@ -184,7 +170,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         issueNumber: issueNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -199,7 +184,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         issueNumber: issueNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -214,7 +198,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         issueNumber: issueNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         title: {
           type: 'string'
         },
@@ -292,7 +275,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         issueNumber: issueNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -308,83 +290,12 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         issueNumber: issueNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         body: {
           type: 'string',
           minLength: 1,
           description: 'Human-facing comment body without the AI footer. It must remain non-empty after trimming and removing any existing AI footer.'
         },
         llmModel: llmModelProperty
-      }
-    }
-  },
-  {
-    name: 'create_pull_request',
-    displayName: 'Create Pull Request',
-    description: 'Publish the local branch at the exact requested commit, verify the remote branch, then create and link a GitHub pull request in one operation. Optional labels and reviewer requests are applied right after creation and reported back; a failure in those follow-up steps does not undo the pull request. The GitHub credential remains inside the trusted plugin worker. When a non-empty body is provided, the plugin appends an AI-authorship footer and includes llmModel when supplied.',
-    parametersSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['paperclipIssueId', 'head', 'headCommitSha', 'base', 'title'],
-      properties: {
-        repository: {
-          type: 'string',
-          description: 'Target GitHub repository as owner/repo or https://github.com/owner/repo. It may be outside Paperclip repository mappings. Omit only when the issue project has exactly one mapped repository.'
-        },
-        workspaceRelativePath: {
-          type: 'string',
-          description: 'Optional path to the local Git checkout, relative to the trusted issue execution workspace. Use this when a general-purpose workspace contains the target repository in a subdirectory.'
-        },
-        paperclipIssueId: {
-          type: 'string',
-          description: 'Paperclip issue id used to resolve the trusted execution workspace and durable pull-request link.'
-        },
-        followThroughAssigneeAgentId: followThroughAssigneeAgentIdProperty,
-        head: {
-          type: 'string',
-          description: 'Plain local branch name to publish. Owner-qualified branches and arbitrary refspecs are rejected.'
-        },
-        headCommitSha: {
-          type: 'string',
-          pattern: '^[0-9a-fA-F]{40}$',
-          description: 'Full 40-character commit SHA that must equal the exact local branch tip and the verified remote branch tip.'
-        },
-        base: {
-          type: 'string',
-          description: 'Base branch name.'
-        },
-        title: {
-          type: 'string'
-        },
-        body: {
-          type: 'string',
-          description: 'Optional human-facing pull request description. If provided, it must remain non-empty after trimming and removing any existing AI footer.'
-        },
-        llmModel: llmModelProperty,
-        draft: {
-          type: 'boolean'
-        },
-        labels: {
-          type: 'array',
-          items: {
-            type: 'string'
-          },
-          description: 'Optional GitHub labels to add to the new pull request, for example the approved `type:` label. Labels are applied after the pull request is created; failures are returned as warnings.'
-        },
-        userReviewers: {
-          type: 'array',
-          items: {
-            type: 'string'
-          },
-          description: 'Optional GitHub user logins to request as reviewers right after creation, for example the linked issue author when they are not the pull request author. Failures are returned as warnings.'
-        },
-        teamReviewers: {
-          type: 'array',
-          items: {
-            type: 'string'
-          },
-          description: 'Optional GitHub team slugs to request as reviewers right after creation. Failures are returned as warnings.'
-        }
       }
     }
   },
@@ -399,7 +310,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -414,7 +324,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         title: {
           type: 'string'
         },
@@ -455,7 +364,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -470,7 +378,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -485,7 +392,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -508,7 +414,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           description: 'Human-facing reply body without the AI footer. It must remain non-empty after trimming and removing any existing AI footer.'
         },
         llmModel: llmModelProperty,
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -525,7 +430,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           type: 'string',
           description: 'GitHub pull request review thread node id.'
         },
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -542,7 +446,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           type: 'string',
           description: 'GitHub pull request review thread node id.'
         },
-        paperclipIssueId: paperclipIssueIdProperty
       }
     }
   },
@@ -557,7 +460,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         userReviewers: {
           type: 'array',
           minItems: 1,
@@ -574,12 +476,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         }
       },
       anyOf: [
-        {
-          required: ['paperclipIssueId', 'userReviewers']
-        },
-        {
-          required: ['paperclipIssueId', 'teamReviewers']
-        },
         {
           required: ['pullRequestNumber', 'userReviewers']
         },
@@ -601,7 +497,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         event: {
           type: 'string',
           enum: ['COMMENT', 'REQUEST_CHANGES'],
@@ -670,14 +565,12 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       additionalProperties: false,
       required: ['name'],
       anyOf: [
-        { required: ['paperclipIssueId'] },
         { required: ['pullRequestNumber'] },
         { required: ['headSha'] }
       ],
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         headSha: {
           type: 'string',
           description: 'Commit SHA to attach the check to. Defaults to the pull request head commit.'
@@ -701,7 +594,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       required: ['checkRunId'],
       properties: {
         repository: repositoryProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         checkRunId: {
           type: 'integer',
           minimum: 1,
@@ -723,7 +615,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         labels: pullRequestLabelsProperty
       }
     }
@@ -740,7 +631,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         labels: pullRequestLabelsProperty
       }
     }
@@ -783,7 +673,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         projectId: projectIdProperty,
         organization: organizationProperty,
         projectNumber: projectNumberProperty
@@ -806,7 +695,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty,
-        paperclipIssueId: paperclipIssueIdProperty,
         fileName: {
           type: 'string',
           description: 'Asset filename. The plugin sanitizes it and preserves a safe extension.'
@@ -839,56 +727,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           type: 'string',
           description: 'Optional artifact branch name. Defaults to paperclip-artifacts-pr-<pullRequestNumber>.'
         }
-      }
-    }
-  },
-  {
-    name: 'link_github_item',
-    displayName: 'Link GitHub Item',
-    description: 'Link a Paperclip issue to a GitHub issue or pull request so GitHub Sync can monitor status even when the repository is not mapped to a Paperclip project.',
-    parametersSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['kind', 'paperclipIssueId'],
-      anyOf: [
-        {
-          required: ['reference']
-        },
-        {
-          required: ['issueNumber']
-        },
-        {
-          required: ['pullRequestNumber']
-        },
-        {
-          required: ['pullRequestUrl']
-        }
-      ],
-      properties: {
-        kind: {
-          type: 'string',
-          enum: ['issue', 'pull_request'],
-          description: 'Whether to link a GitHub issue or pull request.'
-        },
-        paperclipIssueId: {
-          type: 'string',
-          description: 'Paperclip issue id that should receive the GitHub link.'
-        },
-        repository: {
-          type: 'string',
-          description: 'GitHub repository as owner/repo or https://github.com/owner/repo. Required when using a number instead of a full GitHub URL and the Paperclip issue project is not mapped to that repository.'
-        },
-        reference: {
-          type: 'string',
-          description: 'GitHub issue or pull request number, or a full GitHub issue or pull request URL.'
-        },
-        issueNumber: issueNumberProperty,
-        pullRequestNumber: pullRequestNumberProperty,
-        pullRequestUrl: {
-          type: 'string',
-          description: 'Full GitHub pull request URL.'
-        },
-        followThroughAssigneeAgentId: followThroughAssigneeAgentIdProperty
       }
     }
   },
@@ -974,30 +812,6 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           minLength: 1,
           maxLength: 120,
           description: 'Topic of the note to remove.'
-        }
-      }
-    }
-  },
-  {
-    name: 'get_issue_interaction_summary',
-    displayName: 'Get Issue Interaction Summary',
-    description: 'Return a deterministic, sanitized interaction summary for one Paperclip issue over a maximum 30-day [from,to) UTC range.',
-    parametersSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['paperclipIssueId'],
-      properties: {
-        paperclipIssueId: {
-          type: 'string',
-          description: 'Paperclip issue id in the authenticated tool run company.'
-        },
-        from: {
-          type: 'string',
-          description: 'Optional inclusive ISO timestamp. Defaults to 30 days before to.'
-        },
-        to: {
-          type: 'string',
-          description: 'Optional exclusive ISO timestamp. Defaults to the current time.'
         }
       }
     }

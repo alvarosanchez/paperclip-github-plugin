@@ -288,10 +288,6 @@ export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   return record as GitHubSyncPluginConfig;
 }
 
-export function resolvePaperclipApiBaseUrlForPluginAction(value: unknown, fallbackOrigin?: unknown): string | undefined {
-  return normalizePluginConfig(value).paperclipApiBaseUrl ?? normalizePaperclipApiBaseUrl(fallbackOrigin);
-}
-
 export function mergePluginConfig(
   currentValue: unknown,
   patch: GitHubSyncPluginConfigPatch
