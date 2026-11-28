@@ -13,6 +13,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import { GITHUB_SYNC_PLUGIN_ID } from '../kpi-contract.ts';
+import { GITHUB_ROUTE_EVENTS, GITHUB_WEBHOOK_ENDPOINT_KEY, normalizeGitHubEventRoutes } from '../github-webhooks.ts';
 import { parseRepositoryReference, type ParsedRepositoryReference } from '../github-repo.ts';
 import { resolvePaperclipAuthControlsPolicy } from '../paperclip-health.ts';
 import { normalizeCompanyAssigneeOptionsResponse, type GitHubSyncAssigneeOption } from './assignees.ts';
@@ -471,6 +472,212 @@ function GitHubAuthModeSwitch(props: {
         GitHub App
       </button>
     </div>
+  );
+}
+
+interface GitHubWebhookSettingsData {
+  companyConfigured: boolean;
+  appConfigured: boolean;
+  appSlug?: string;
+  webhookSecretConfigured: boolean;
+  routes: unknown[];
+  agents: Array<{ id: string; name: string; status?: string }>;
+}
+
+const GITHUB_EVENT_ROUTES_EXAMPLE = `[
+  {
+    "id": "first-pass-review",
+    "event": "ci_completed",
+    "agentId": "<reviewer agent id>",
+    "repositories": ["micronaut-projects/*"],
+    "excludedLabels": ["risk-tier: t0"],
+    "instructions": "Run the AI first pass on this pull request."
+  }
+]`;
+
+function generateGitHubWebhookSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * GitHub App events: the webhook URL to paste into the App, its secret, and the routes that decide
+ * which events wake which agent. Routes are validated with the same rules the worker applies.
+ */
+function GitHubEventRoutesSection(props: {
+  companyId: string | null;
+  pluginIdFromLocation: string | null;
+  disabled: boolean;
+}): React.JSX.Element | null {
+  const toast = usePluginToast();
+  const data = usePluginData<GitHubWebhookSettingsData>(
+    'settings.githubWebhooks',
+    props.companyId ? { companyId: props.companyId } : {}
+  );
+  const [routesDraft, setRoutesDraft] = useState<string | null>(null);
+  const [newSecret, setNewSecret] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  if (!props.companyId) {
+    return null;
+  }
+
+  const companyId = props.companyId;
+  const saved = data.data;
+  const savedRoutesText = saved && saved.routes.length > 0 ? JSON.stringify(saved.routes, null, 2) : '';
+  const routesText = routesDraft ?? savedRoutesText;
+  let routesError: string | null = null;
+  let parsedRoutes: unknown[] = [];
+  if (routesText.trim()) {
+    try {
+      const parsed = JSON.parse(routesText) as unknown;
+      normalizeGitHubEventRoutes(parsed);
+      parsedRoutes = parsed as unknown[];
+    } catch (error) {
+      routesError = error instanceof SyntaxError ? `Invalid JSON: ${error.message}` : getActionErrorMessage(error, 'Invalid routes.');
+    }
+  }
+  const knownAgentIds = new Set((saved?.agents ?? []).map((agent) => agent.id));
+  const unknownAgents = routesError
+    ? []
+    : parsedRoutes
+      .map((route) => String((route as Record<string, unknown>).agentId ?? '').trim())
+      .filter((agentId) => agentId && knownAgentIds.size > 0 && !knownAgentIds.has(agentId));
+  const webhookUrl = `${window.location.origin}/api/plugins/${GITHUB_SYNC_PLUGIN_ID}/webhooks/${GITHUB_WEBHOOK_ENDPOINT_KEY}`;
+  const dirty = routesDraft !== null && routesDraft !== savedRoutesText;
+  const canSave = !props.disabled && !saving && !routesError && unknownAgents.length === 0 && (dirty || newSecret !== null);
+
+  async function handleSave(): Promise<void> {
+    setSaving(true);
+    try {
+      const pluginId = await resolveCurrentPluginId(props.pluginIdFromLocation);
+      if (!pluginId) {
+        throw new Error('Plugin id is required to save event routes.');
+      }
+
+      const patch: GitHubSyncPluginConfigPatch = {};
+      if (newSecret !== null) {
+        const secretName = `github_sync_webhook_secret_${companyId.replace(/[^a-z0-9]+/gi, '_').toLowerCase()}`;
+        const secret = await resolveOrCreateCompanySecret(companyId, secretName, newSecret);
+        patch.githubWebhookSecretRefs = { [companyId]: secret.id };
+      }
+      if (dirty) {
+        patch.githubEventRoutesByCompanyId = { [companyId]: parsedRoutes.length > 0 ? parsedRoutes : null };
+      }
+      await patchPluginConfig(pluginId, companyId, patch);
+      setRoutesDraft(null);
+      setNewSecret(null);
+      toast({ title: 'GitHub events saved', tone: 'success' });
+      await data.refresh();
+    } catch (error) {
+      toast({
+        title: 'Could not save GitHub events',
+        body: getActionErrorMessage(error, 'Saving the event routes failed.'),
+        tone: 'error'
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="ghsync__section">
+      <div className="ghsync__section-head">
+        <div className="ghsync__section-copy">
+          <div className="ghsync__section-title-row">
+            <h4>GitHub App events</h4>
+            <div className="ghsync__section-tags">
+              <span className="ghsync__scope-pill ghsync__scope-pill--company">Company</span>
+            </div>
+          </div>
+          <p>
+            GitHub sends App events here, and each matching route wakes its agent with the event as context. No Paperclip
+            issue is created.
+          </p>
+        </div>
+        <span className={`ghsync__badge ${getToneClass(saved?.webhookSecretConfigured ? 'success' : 'neutral')}`}>
+          {saved?.webhookSecretConfigured ? 'Secret saved' : 'No secret'}
+        </span>
+      </div>
+
+      {saved && !saved.appConfigured ? (
+        <p className="ghsync__hint">Save GitHub App credentials above first: events are only accepted from that App's installation.</p>
+      ) : null}
+
+      <div className="ghsync__field">
+        <label htmlFor="github-webhook-url">Webhook URL</label>
+        <input id="github-webhook-url" className="ghsync__input" type="text" readOnly value={webhookUrl} />
+        <span>
+          In the GitHub App settings, set this as the webhook URL, turn the webhook on, and subscribe to the events your
+          routes use (Pull request, Issues, Issue comment, Pull request review, Pull request review comment, Check suite,
+          Workflow run).
+        </span>
+      </div>
+
+      <div className="ghsync__field">
+        <label htmlFor="github-webhook-secret">Webhook secret</label>
+        {newSecret !== null ? (
+          <>
+            <input id="github-webhook-secret" className="ghsync__input" type="text" readOnly value={newSecret} />
+            <span>Copy this into the App's webhook secret now. It is stored as a company secret and not shown again after saving.</span>
+          </>
+        ) : (
+          <div className="ghsync__button-row">
+            <button
+              type="button"
+              className={getPluginActionClassName({ variant: 'secondary' })}
+              disabled={props.disabled}
+              onClick={() => setNewSecret(generateGitHubWebhookSecret())}
+            >
+              {saved?.webhookSecretConfigured ? 'Replace secret' : 'Generate secret'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="ghsync__field">
+        <label htmlFor="github-event-routes">Event routes (JSON)</label>
+        <textarea
+          id="github-event-routes"
+          className="ghsync__input"
+          rows={12}
+          value={routesText}
+          disabled={props.disabled}
+          onChange={(event) => setRoutesDraft(event.currentTarget.value)}
+          placeholder={GITHUB_EVENT_ROUTES_EXAMPLE}
+          spellCheck={false}
+        />
+        <span>
+          Events: {GITHUB_ROUTE_EVENTS.join(', ')}. Optional filters: actions, repositories, includeDrafts,
+          includeBotAuthors, requiredLabels, excludedLabels, excludedAuthors, requireMention (comments) and instructions.
+        </span>
+        {routesError ? <p className="ghsync__hint ghsync__hint--error">{routesError}</p> : null}
+        {unknownAgents.length > 0 ? (
+          <p className="ghsync__hint ghsync__hint--error">Unknown agent id: {unknownAgents.join(', ')}</p>
+        ) : null}
+        {saved && saved.agents.length > 0 ? (
+          <span>
+            Agents: {saved.agents.map((agent) => `${agent.name} (${agent.id})`).join(', ')}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="ghsync__actions">
+        <div className="ghsync__button-row">
+          <button
+            type="button"
+            className={getPluginActionClassName({ variant: 'primary' })}
+            disabled={!canSave}
+            onClick={() => {
+              void handleSave();
+            }}
+          >
+            <LoadingButtonContent busy={saving} label="Save GitHub events" busyLabel="Saving…" />
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -13002,6 +13209,12 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
               </div>
             ) : null}
           </section>
+
+          <GitHubEventRoutesSection
+            companyId={hostContext.companyId ?? null}
+            pluginIdFromLocation={pluginIdFromLocation}
+            disabled={settingsMutationsLocked}
+          />
 
           {boardAccessSettingsVisible ? (
             <section className="ghsync__section">
