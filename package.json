@@ -1,7 +1,7 @@
 {
   "name": "paperclip-github-plugin",
   "version": "0.19.0",
-  "description": "Paperclip plugin for synchronizing GitHub issues into Paperclip projects.",
+  "description": "Paperclip plugin that gives agents a GitHub App identity, GitHub tools, webhook wakes and shared memory.",
   "license": "Apache-2.0",
   "type": "module",
   "packageManager": "pnpm@12.4.2",
@@ -34,25 +34,18 @@
     "dev": "node ./scripts/build.mjs --watch",
     "dev:ui": "paperclip-plugin-dev-server --root . --ui-dir dist/ui --port 4177",
     "prepack": "pnpm build",
-    "test": "node --test tests/build-script.spec.mjs && tsx --test tests/github-app-auth.spec.ts tests/github-webhooks.spec.ts tests/agent-memory.spec.ts tests/git-branch-publisher.spec.ts tests/issue-interactions.spec.ts tests/issue-interactions-integration.spec.ts tests/plugin.spec.ts",
-    "test:e2e": "pnpm build && pnpm exec playwright install chromium && node ./scripts/e2e/run-paperclip-smoke.mjs",
-    "typecheck": "tsc --noEmit",
-    "verify:manual": "pnpm build && node ./scripts/e2e/manual-paperclip-verify.mjs"
+    "test": "node --test tests/build-script.spec.mjs && tsx --test tests/github-app-auth.spec.ts tests/github-webhooks.spec.ts tests/agent-memory.spec.ts tests/plugin.spec.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@octokit/rest": "^22.0.1",
     "@paperclipai/plugin-sdk": "^2026.831.1",
-    "react": "^19.3.1",
-    "react-markdown": "^10.1.0",
-    "rehype-raw": "^7.0.0",
-    "rehype-sanitize": "^6.0.0",
-    "remark-gfm": "^4.0.1"
+    "react": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "24.13.5",
     "@types/react": "19.3.0",
     "esbuild": "0.28.2",
-    "playwright": "1.63.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   }

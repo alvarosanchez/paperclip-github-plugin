@@ -41,16 +41,6 @@ test('build script reports missing local dependencies clearly when node_modules 
   }
 });
 
-test('release verification harnesses default to the current Paperclip release', async () => {
-  const smokeScript = await readFile(new URL('../scripts/e2e/run-paperclip-smoke.mjs', import.meta.url), 'utf8');
-  const manualScript = await readFile(new URL('../scripts/e2e/manual-paperclip-verify.mjs', import.meta.url), 'utf8');
-
-  assert.match(smokeScript, new RegExp(`const defaultPaperclipaiVersion = '${RELEASE_UNDER_TEST.replaceAll('.', '\\.')}'`));
-  assert.match(manualScript, new RegExp(`const defaultPaperclipaiVersion = '${RELEASE_UNDER_TEST.replaceAll('.', '\\.')}'`));
-  assert.match(smokeScript, /node@24/);
-  assert.match(manualScript, /node@24/);
-});
-
 test('plugin SDK dependency targets the current Paperclip release', async () => {
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -72,46 +62,21 @@ test('GitHub workflows let packageManager select the pnpm version', async () => 
   assert.match(pnpmWorkspace, /minimumReleaseAgeExclude:\n  - '@paperclipai\/plugin-sdk@2026\.831\.1'\n  - '@paperclipai\/shared@2026\.831\.1'\n?$/);
 });
 
-test('documents and enforces the Paperclip 2026.831 GitHub Sync adoption boundary', async () => {
+test('documents and enforces the Paperclip 2026.831 company-scoped boundary', async () => {
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   const spec = await readFile(new URL('../SPEC.md', import.meta.url), 'utf8');
   const manifestSource = await readFile(new URL('../src/manifest.ts', import.meta.url), 'utf8');
   const workerSource = await readFile(new URL('../src/worker.ts', import.meta.url), 'utf8');
 
-  // 2026.831: company-scoped plugin config, secret refs re-enabled, tool gateway, unused capabilities.
-  assert.match(readme, /Paperclip 2026\.831 compatibility boundary/);
-  assert.match(readme, /company-scoped/i);
   assert.match(readme, /"type": "secret_ref"/);
   assert.match(readme, /tool gateway/i);
-  assert.match(spec, /## Paperclip 2026\.831 compatibility boundary/);
-  assert.match(spec, /MUST declare `multiCompanyConfig: true`/);
-  assert.match(spec, /MUST pass the company id to `ctx\.config\.get\(companyId\)`/);
-  assert.match(spec, /MUST NOT read plugin config from `onHealth\(\)`/);
-  assert.match(spec, /tool gateway/i);
-  assert.match(spec, /MUST NOT declare `issue\.interactions\.read`, `issue\.attachments\.read`, `approvals\.read`, `issue\.comments\.create_human_attributed`, `issue\.interactions\.respond`, or `approvals\.respond`/);
-  assert.match(spec, /MUST NOT declare a strict `minimumHostVersion` or `minimumPaperclipVersion` gate/);
+  assert.match(spec, /MUST NOT create, update or sync Paperclip issues or projects/);
+  assert.match(spec, /MUST NOT read instance-wide config/);
+  assert.match(spec, /no strict host-version gate/);
   assert.match(workerSource, /multiCompanyConfig:\s*true/);
   assert.match(workerSource, /async onConfigChanged\(/);
   assert.doesNotMatch(workerSource, /async onHealth\(/);
+  assert.doesNotMatch(workerSource, /ctx\.issues\.|ctx\.projects\.|ctx\.jobs\./, 'the worker no longer touches Paperclip issues, projects or jobs');
   assert.doesNotMatch(manifestSource, /minimumHostVersion|minimumPaperclipVersion/);
-  assert.doesNotMatch(
-    manifestSource,
-    /issue\.interactions\.read|issue\.attachments\.read|approvals\.read|issue\.comments\.create_human_attributed|issue\.interactions\.respond|approvals\.respond/
-  );
-
-  // Still true since 2026.626: no duplicate external-object provider, no watchdog coupling.
-  assert.match(readme, /external object references and task watchdogs/i);
-  assert.match(readme, /built-in GitHub external-object provider/i);
-  assert.match(readme, /retires its plugin comment-annotation slot/i);
-  assert.match(readme, /do not use them to poll GitHub PR state/i);
-  assert.match(spec, /MUST NOT declare a duplicate GitHub `external\.objects\.\*` provider/i);
-  assert.match(spec, /MUST NOT declare the legacy `commentAnnotation` UI slot/i);
-  assert.match(spec, /GitHub Sync MUST NOT create, read, update, delete, or auto-attach `\/api\/issues\/:id\/watchdog` configuration/i);
-  assert.match(spec, /tools are normal company-scoped plugin tools, not currently task-watchdog-scope-aware/i);
-
-  assert.doesNotMatch(manifestSource, /external\.objects\./);
-  assert.doesNotMatch(manifestSource, /commentAnnotation/);
-  assert.doesNotMatch(manifestSource, /watchdog/i);
-  assert.doesNotMatch(workerSource, /\/watchdog\b/);
-  assert.doesNotMatch(workerSource, /upsertIssueWatchdog|watchdog\s*:/);
+  assert.doesNotMatch(manifestSource, /external\.objects\.|commentAnnotation|watchdog/i);
 });

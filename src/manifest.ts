@@ -3,15 +3,10 @@ import type { PaperclipPluginManifestV1 } from '@paperclipai/plugin-sdk';
 
 import { GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
 import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
-import {
-  COMPANY_METRIC_API_ROUTE_KEY,
-  COMPANY_METRIC_API_ROUTE_PATH,
-  GITHUB_SYNC_PLUGIN_ID
-} from './kpi-contract.ts';
+import { GITHUB_SYNC_PLUGIN_ID } from './plugin-id.ts';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version?: unknown };
-const SCHEDULE_TICK_CRON = '* * * * *';
 const MANIFEST_VERSION =
   process.env.PLUGIN_VERSION?.trim()
   || (typeof packageJson.version === 'string' && packageJson.version.trim())
@@ -41,33 +36,17 @@ export const manifest: PaperclipPluginManifestV1 = {
   id: GITHUB_SYNC_PLUGIN_ID,
   apiVersion: 1,
   version: MANIFEST_VERSION,
-  displayName: 'GitHub Sync',
-  description: 'Synchronize GitHub issues into Paperclip projects.',
+  displayName: 'GitHub',
+  description: 'GitHub App identity, webhook wakes, GitHub tools and shared memory for Paperclip agents.',
   author: 'Álvaro Sánchez-Mariscal',
   categories: ['connector', 'ui'],
   capabilities: [
-    'ui.sidebar.register',
-    'ui.page.register',
-    'ui.dashboardWidget.register',
-    'ui.detailTab.register',
-    'ui.action.register',
     'plugin.state.read',
     'plugin.state.write',
     'instance.settings.register',
-    'projects.read',
-    'execution.workspaces.read',
-    'issues.read',
-    'issues.checkout',
-    'issues.create',
-    'issues.update',
-    'issues.wakeup',
-    'issue.relations.read',
-    'issue.comments.read',
-    'issue.comments.create',
+    'companies.read',
     'agents.read',
     'agents.invoke',
-    'jobs.schedule',
-    'api.routes.register',
     'http.outbound',
     'secrets.read-ref',
     'agent.tools.register',
@@ -80,12 +59,6 @@ export const manifest: PaperclipPluginManifestV1 = {
         type: 'object',
         title: 'GitHub Token Secrets',
         description: 'Company id to Paperclip secret reference for the GitHub token.',
-        additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
-      },
-      paperclipBoardApiTokenRefs: {
-        type: 'object',
-        title: 'Paperclip Board Token Secrets',
-        description: 'Company id to Paperclip secret reference for the board access token.',
         additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
       },
       githubAppsByCompanyId: {
@@ -122,30 +95,9 @@ export const manifest: PaperclipPluginManifestV1 = {
           type: 'array',
           items: { type: 'object' }
         }
-      },
-      paperclipApiBaseUrl: {
-        type: 'string',
-        title: 'Trusted Paperclip API Origin'
       }
     }
   },
-  jobs: [
-    {
-      jobKey: 'sync.github-issues',
-      displayName: 'Sync GitHub issues',
-      description: 'Checks for GitHub issue updates and syncs them on the configured cadence.',
-      schedule: SCHEDULE_TICK_CRON
-    }
-  ],
-  apiRoutes: [
-    {
-      routeKey: COMPANY_METRIC_API_ROUTE_KEY,
-      method: 'POST',
-      path: COMPANY_METRIC_API_ROUTE_PATH,
-      auth: 'agent',
-      capability: 'api.routes.register'
-    }
-  ],
   webhooks: [
     {
       endpointKey: GITHUB_WEBHOOK_ENDPOINT_KEY,
@@ -161,56 +113,9 @@ export const manifest: PaperclipPluginManifestV1 = {
   ui: {
     slots: [
       {
-        type: 'page',
-        id: 'paperclip-github-plugin-project-pull-requests-page',
-        displayName: 'Pull Requests',
-        exportName: 'GitHubSyncProjectPullRequestsPage',
-        routePath: 'github-pull-requests'
-      },
-      {
-        type: 'projectSidebarItem',
-        id: 'paperclip-github-plugin-project-pull-requests-sidebar-item',
-        displayName: 'Pull Requests',
-        exportName: 'GitHubSyncProjectPullRequestsSidebarItem',
-        entityTypes: ['project'],
-        order: 40
-      },
-      {
-        type: 'dashboardWidget',
-        id: 'paperclip-github-plugin-dashboard-widget',
-        displayName: 'GitHub Sync',
-        exportName: 'GitHubSyncDashboardWidget'
-      },
-      {
-        type: 'dashboardWidget',
-        id: 'paperclip-github-plugin-kpi-dashboard-widget',
-        displayName: 'GitHub KPIs',
-        exportName: 'GitHubSyncKpiDashboardWidget'
-      },
-      {
-        type: 'taskDetailView',
-        id: 'paperclip-github-plugin-issue-detail-tab',
-        displayName: 'GitHub',
-        exportName: 'GitHubSyncIssueTaskDetailView',
-        entityTypes: ['issue']
-      },
-      {
-        type: 'globalToolbarButton',
-        id: 'paperclip-github-plugin-global-toolbar-button',
-        displayName: 'GitHub Sync',
-        exportName: 'GitHubSyncGlobalToolbarButton'
-      },
-      {
-        type: 'toolbarButton',
-        id: 'paperclip-github-plugin-toolbar-button',
-        displayName: 'GitHub Sync',
-        exportName: 'GitHubSyncEntityToolbarButton',
-        entityTypes: ['project']
-      },
-      {
         type: 'settingsPage',
         id: 'paperclip-github-plugin-settings-page',
-        displayName: 'GitHub Sync',
+        displayName: 'GitHub',
         exportName: 'GitHubSyncSettingsPage'
       }
     ]

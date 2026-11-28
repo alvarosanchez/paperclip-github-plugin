@@ -1,21 +1,8 @@
-import { normalizePaperclipHealthResponse, type PaperclipHealthResponse } from '../paperclip-health.ts';
+
 
 const JSON_CONTENT_TYPE_PATTERN = /\b(?:application\/json|[^;\s]+\/[^;\s]+\+json)\b/i;
 const HTML_LIKE_RESPONSE_PATTERN = /^\s*</;
 const MAX_RESPONSE_PREVIEW_LENGTH = 160;
-
-function resolveBrowserOrigin(): string | null {
-  if (typeof window === 'undefined' || typeof window.location?.origin !== 'string') {
-    return null;
-  }
-
-  const origin = window.location.origin.trim();
-  return origin ? origin : null;
-}
-
-function isAbsoluteUrl(value: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
-}
 
 function isJsonContentType(contentType: string | null): boolean {
   if (!contentType) {
@@ -87,41 +74,6 @@ function extractErrorMessage(body: unknown): string | null {
   return null;
 }
 
-export function buildPaperclipUrl(pathOrUrl: string, origin?: string): string | null {
-  const trimmed = typeof pathOrUrl === 'string' ? pathOrUrl.trim() : '';
-  if (!trimmed) {
-    return null;
-  }
-
-  if (isAbsoluteUrl(trimmed)) {
-    return trimmed;
-  }
-
-  const resolvedOrigin = origin ?? resolveBrowserOrigin();
-  if (!resolvedOrigin) {
-    return null;
-  }
-
-  return new URL(trimmed, resolvedOrigin).toString();
-}
-
-export function resolveCliAuthPollUrl(pollUrlOrPath?: string, origin?: string): string | null {
-  const trimmed = typeof pollUrlOrPath === 'string' ? pollUrlOrPath.trim() : '';
-  if (!trimmed) {
-    return null;
-  }
-
-  if (isAbsoluteUrl(trimmed)) {
-    return trimmed;
-  }
-
-  const normalizedPath = trimmed.startsWith('/api/')
-    ? trimmed
-    : `/api${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
-
-  return buildPaperclipUrl(normalizedPath, origin);
-}
-
 export async function readPaperclipJsonResponse<T>(response: Response, requestUrl?: string): Promise<T> {
   const responseText = await response.text();
 
@@ -179,17 +131,4 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
   });
 
   return readPaperclipJsonResponse<T>(response, url);
-}
-
-export async function fetchPaperclipHealth(origin?: string): Promise<PaperclipHealthResponse | null> {
-  const url = buildPaperclipUrl('/api/health', origin);
-  if (!url) {
-    return null;
-  }
-
-  try {
-    return normalizePaperclipHealthResponse(await fetchJson<unknown>(url));
-  } catch {
-    return null;
-  }
 }

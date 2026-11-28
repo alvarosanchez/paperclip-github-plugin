@@ -106,15 +106,13 @@ test('describeGitHubApp returns the bot login and installations, and explains re
   );
 });
 
-test('selectGitHubAppInstallation picks the only installation or the one owning the mapped repositories', () => {
+test('selectGitHubAppInstallation picks the only installation or the one for the named account', () => {
   const organization = { id: 1, account: 'micronaut-projects', accountType: 'Organization', repositorySelection: 'all' };
   const personal = { id: 2, account: 'alvarosanchez', accountType: 'User', repositorySelection: 'selected' };
 
-  assert.equal(selectGitHubAppInstallation([personal], []), personal);
-  assert.equal(
-    selectGitHubAppInstallation([personal, organization], [{ repositoryUrl: 'https://github.com/micronaut-projects/micronaut-core' }]),
-    organization
-  );
-  assert.throws(() => selectGitHubAppInstallation([], []), /not installed/);
-  assert.throws(() => selectGitHubAppInstallation([personal, organization], []), /installed on alvarosanchez, micronaut-projects/);
+  assert.equal(selectGitHubAppInstallation([personal], ''), personal);
+  assert.equal(selectGitHubAppInstallation([personal, organization], 'Micronaut-Projects'), organization);
+  assert.throws(() => selectGitHubAppInstallation([], ''), /not installed/);
+  assert.throws(() => selectGitHubAppInstallation([personal, organization], ''), /installed on alvarosanchez, micronaut-projects/);
+  assert.throws(() => selectGitHubAppInstallation([personal], 'micronaut-projects'), /not installed on micronaut-projects/);
 });

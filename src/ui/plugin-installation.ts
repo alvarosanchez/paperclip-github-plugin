@@ -1,4 +1,4 @@
-const SETTINGS_INDEX_HREF = '/instance/settings/plugins';
+
 const GITHUB_SYNC_PLUGIN_KEY = 'paperclip-github-plugin';
 const GITHUB_SYNC_PLUGIN_DISPLAY_NAME = 'GitHub Sync';
 
@@ -54,9 +54,4 @@ export function resolveInstalledGitHubSyncPluginId(
 
   const record = resolveGitHubSyncPluginRecord(records);
   return getStringValue(record, 'id') ?? getStringValue(record, 'pluginId');
-}
-
-export function resolvePluginSettingsHref(records: unknown): string {
-  const pluginId = resolveInstalledGitHubSyncPluginId(records);
-  return pluginId ? `${SETTINGS_INDEX_HREF}/${pluginId}` : SETTINGS_INDEX_HREF;
 }

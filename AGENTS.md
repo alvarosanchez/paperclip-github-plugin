@@ -4,7 +4,7 @@ Guidance for agents working in this repository.
 
 ## Repository intent
 
-This repo contains a single Paperclip plugin package for GitHub synchronization workflows. Treat the repository root as the package root.
+This repo contains a single Paperclip plugin package that gives Paperclip agents a GitHub App identity, GitHub tools, webhook wakes and shared memory. It does not sync GitHub issues into Paperclip. Treat the repository root as the package root.
 
 ## Package layout
 
@@ -12,7 +12,6 @@ This repo contains a single Paperclip plugin package for GitHub synchronization 
 .
 ├── .github/workflows/
 ├── scripts/
-│   └── e2e/
 ├── src/
 │   ├── manifest.ts
 │   ├── worker.ts
@@ -33,7 +32,7 @@ Read these before changing behavior:
 - `SPEC.md` - plugin requirements that must remain true
 - `README.md` - package purpose and current workflow
 - `src/manifest.ts` - plugin registration, capabilities, and UI slot metadata
-- `src/worker.ts` - worker logic, sync behavior, and persisted plugin state
+- `src/worker.ts` - worker logic, agent tools, webhook handling, and persisted plugin state
 - `src/ui/index.tsx` - in-host Paperclip UI surfaces
 - `tests/plugin.spec.ts` - minimum fast contract coverage
 - `paperclip-plugin-ui` - global reusable Paperclip plugin UI patterns discovered in this repo
@@ -86,8 +85,6 @@ pnpm build
 Use these selectively:
 
 - `pnpm test` for code changes in `src/` or `tests/`
-- `pnpm test:e2e` when touching manifest contributions, UI mount behavior, plugin installation flow, or the e2e harness
-- `pnpm verify:manual` when the task benefits from visual inspection inside a real Paperclip host
 
 ## Documentation expectations
 
