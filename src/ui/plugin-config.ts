@@ -14,13 +14,27 @@ export type PluginConfigSecretRefInput = string | PluginSecretRefBinding;
 export type PluginConfigBoardTokenRefs = Record<string, PluginSecretRefBinding>;
 export type PluginConfigGitHubTokenRefs = Record<string, PluginSecretRefBinding>;
 
+export interface PluginConfigGitHubApp {
+  appId: string;
+  installationId: number;
+  slug?: string;
+}
+
+export type PluginConfigGitHubApps = Record<string, PluginConfigGitHubApp>;
+
 export interface GitHubSyncPluginConfig extends Record<string, unknown> {
+  githubAppsByCompanyId?: PluginConfigGitHubApps;
+  githubAppPrivateKeyRefs?: PluginConfigGitHubTokenRefs;
   githubTokenRefs?: PluginConfigGitHubTokenRefs;
   paperclipBoardApiTokenRefs?: PluginConfigBoardTokenRefs;
   paperclipApiBaseUrl?: string;
 }
 
 export interface GitHubSyncPluginConfigPatch extends Record<string, unknown> {
+  /** A `null` value removes that company's App configuration. */
+  githubAppsByCompanyId?: Record<string, PluginConfigGitHubApp | null>;
+  /** A `null` value removes that company's App private key ref. */
+  githubAppPrivateKeyRefs?: Record<string, PluginConfigSecretRefInput | null>;
   githubTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipBoardApiTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipApiBaseUrl?: string;
@@ -105,7 +119,7 @@ export function hasLegacyPluginSecretRefs(value: unknown): boolean {
     return false;
   }
 
-  return [value.githubTokenRefs, value.paperclipBoardApiTokenRefs].some((refs) =>
+  return [value.githubTokenRefs, value.paperclipBoardApiTokenRefs, value.githubAppPrivateKeyRefs].some((refs) =>
     isPlainRecord(refs)
     && Object.values(refs).some((secretRef) => !isPluginSecretRefBinding(secretRef) && Boolean(normalizeOptionalString(secretRef)))
   );
@@ -119,6 +133,71 @@ export function normalizePluginConfigGitHubTokenRefs(value: unknown): PluginConf
   return normalizeCompanySecretRefMap(value);
 }
 
+function normalizePositiveInteger(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+
+  const normalized = normalizeOptionalString(value);
+  return normalized && /^\d+$/.test(normalized) && Number(normalized) > 0 ? Number(normalized) : undefined;
+}
+
+export function normalizePluginConfigGitHubApp(value: unknown): PluginConfigGitHubApp | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const appId = normalizePositiveInteger(value.appId);
+  const installationId = normalizePositiveInteger(value.installationId);
+  const slug = normalizeOptionalString(value.slug);
+  return appId && installationId
+    ? { appId: String(appId), installationId, ...(slug ? { slug } : {}) }
+    : undefined;
+}
+
+export function normalizePluginConfigGitHubApps(value: unknown): PluginConfigGitHubApps | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const entries = Object.entries(value)
+    .map(([companyId, app]) => {
+      const normalizedCompanyId = normalizeOptionalString(companyId);
+      const normalizedApp = normalizePluginConfigGitHubApp(app);
+      return normalizedCompanyId && normalizedApp ? [normalizedCompanyId, normalizedApp] as const : null;
+    })
+    .filter((entry): entry is readonly [string, PluginConfigGitHubApp] => Boolean(entry));
+
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Merges a per-company map patch into the current map: a company key with `null` removes that
+ * company's entry, any other value replaces it, and companies absent from the patch are kept.
+ */
+function mergeCompanyMap<T>(
+  current: Record<string, T> | undefined,
+  patch: Record<string, unknown> | undefined,
+  normalizeEntry: (value: unknown) => T | undefined
+): Record<string, T> | undefined {
+  const merged: Record<string, T> = { ...(current ?? {}) };
+  for (const [companyId, value] of Object.entries(patch ?? {})) {
+    const normalizedCompanyId = normalizeOptionalString(companyId);
+    if (!normalizedCompanyId) {
+      continue;
+    }
+
+    const normalizedValue = value === null ? undefined : normalizeEntry(value);
+    if (normalizedValue === undefined) {
+      delete merged[normalizedCompanyId];
+    } else {
+      merged[normalizedCompanyId] = normalizedValue;
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   if (!isPlainRecord(value)) {
     return {};
@@ -128,6 +207,20 @@ export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   const githubTokenRefs = normalizePluginConfigGitHubTokenRefs(record.githubTokenRefs);
   const paperclipBoardApiTokenRefs = normalizePluginConfigBoardTokenRefs(record.paperclipBoardApiTokenRefs);
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
+  const githubAppsByCompanyId = normalizePluginConfigGitHubApps(record.githubAppsByCompanyId);
+  const githubAppPrivateKeyRefs = normalizeCompanySecretRefMap(record.githubAppPrivateKeyRefs);
+
+  if (githubAppsByCompanyId) {
+    record.githubAppsByCompanyId = githubAppsByCompanyId;
+  } else {
+    delete record.githubAppsByCompanyId;
+  }
+
+  if (githubAppPrivateKeyRefs) {
+    record.githubAppPrivateKeyRefs = githubAppPrivateKeyRefs;
+  } else {
+    delete record.githubAppPrivateKeyRefs;
+  }
 
   if (githubTokenRefs) {
     record.githubTokenRefs = githubTokenRefs;
@@ -163,10 +256,33 @@ export function mergePluginConfig(
   const patchGitHubTokenRefs = normalizePluginConfigGitHubTokenRefs(patch.githubTokenRefs);
   const currentBoardTokenRefs = normalizePluginConfigBoardTokenRefs(current.paperclipBoardApiTokenRefs);
   const patchBoardTokenRefs = normalizePluginConfigBoardTokenRefs(patch.paperclipBoardApiTokenRefs);
+  const { githubAppsByCompanyId: patchGitHubApps, githubAppPrivateKeyRefs: patchGitHubAppKeyRefs, ...restPatch } = patch;
   const next = normalizePluginConfig({
     ...current,
-    ...patch
+    ...restPatch
   });
+
+  const mergedGitHubApps = mergeCompanyMap(
+    normalizePluginConfigGitHubApps(current.githubAppsByCompanyId),
+    patchGitHubApps,
+    normalizePluginConfigGitHubApp
+  );
+  if (mergedGitHubApps) {
+    next.githubAppsByCompanyId = mergedGitHubApps;
+  } else {
+    delete next.githubAppsByCompanyId;
+  }
+
+  const mergedGitHubAppKeyRefs = mergeCompanyMap(
+    normalizeCompanySecretRefMap(current.githubAppPrivateKeyRefs),
+    patchGitHubAppKeyRefs,
+    normalizePluginSecretRefBinding
+  );
+  if (mergedGitHubAppKeyRefs) {
+    next.githubAppPrivateKeyRefs = mergedGitHubAppKeyRefs;
+  } else {
+    delete next.githubAppPrivateKeyRefs;
+  }
 
   if ('githubTokenRefs' in patch) {
     const mergedGitHubTokenRefs = {

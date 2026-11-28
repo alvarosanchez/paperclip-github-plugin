@@ -85,6 +85,26 @@ export const manifest: PaperclipPluginManifestV1 = {
         description: 'Company id to Paperclip secret reference for the board access token.',
         additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
       },
+      githubAppsByCompanyId: {
+        type: 'object',
+        title: 'GitHub App Authentication',
+        description: 'Company id to the GitHub App and installation the company authenticates as. Takes precedence over the GitHub token.',
+        additionalProperties: {
+          type: 'object',
+          properties: {
+            appId: { type: 'string' },
+            installationId: { type: 'integer' },
+            slug: { type: 'string' }
+          },
+          required: ['appId', 'installationId']
+        }
+      },
+      githubAppPrivateKeyRefs: {
+        type: 'object',
+        title: 'GitHub App Private Key Secrets',
+        description: 'Company id to Paperclip secret reference for the GitHub App private key.',
+        additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
+      },
       paperclipApiBaseUrl: {
         type: 'string',
         title: 'Trusted Paperclip API Origin'

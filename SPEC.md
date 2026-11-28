@@ -6,7 +6,7 @@ GitHub Sync is a Paperclip plugin for registering one or more GitHub repositorie
 
 The plugin MUST provide a settings page inside Paperclip where an operator can configure:
 
-- a GitHub token stored as a company-scoped Paperclip secret reference
+- a GitHub token stored as a company-scoped Paperclip secret reference, or GitHub App credentials (App ID, installation and a private key stored as a company-scoped Paperclip secret reference)
 - an optional external config file at `${PAPERCLIP_HOME:-~/.paperclip}/plugins/github-sync/config.json` for worker-only global values such as a raw `githubToken`
 - Paperclip board access, which is optional but configurable on `deploymentMode: "local_trusted"` deployments and required when the Paperclip deployment reports `deploymentMode: "authenticated"`
 - one or more GitHub repository mappings
@@ -34,6 +34,8 @@ The settings page MUST allow saving mappings and triggering a manual sync.
 ## Secret handling
 
 - The raw GitHub token MUST NOT be persisted in plugin state.
+- A company MAY authenticate as a GitHub App instead of with a token. The settings UI MUST validate the App ID and private key against GitHub (`GET /app` and `GET /app/installations`) before saving, MUST store the private key only as a company secret, and MUST save the App ID, installation ID and slug in `githubAppsByCompanyId` and the key's secret ref in `githubAppPrivateKeyRefs`, both keyed by company id. Saving a token for that company MUST remove its App configuration, and saving App credentials MUST NOT remove its token secret ref.
+- When a company has App configuration, the worker MUST use an installation access token for every GitHub call made for that company (sync, agent tools, branch publication), MUST take precedence over any token configured for that company, MUST mint installation tokens from an RS256 App JWT that lives under ten minutes, and MUST cache each installation token and renew it before it expires instead of minting one per call. The raw private key and installation tokens MUST NOT be persisted in plugin state or plugin config.
 - Saving a token from the settings UI MUST create or reuse a company secret through the Paperclip host API.
 - The plugin MUST persist only the resulting secret UUID, keyed by company, in plugin state and MUST mirror it into that company's plugin config as the shared `{ "type": "secret_ref", "secretId": "<uuid>" }` binding, because Paperclip `2026.831` binds and resolves plugin secret refs only from that shape and only for the company that owns the config row.
 - The worker MUST resolve that secret at runtime via `ctx.secrets.resolve({ type: "secret_ref", secretId }, { companyId, configPath })`, MUST accept both the binding object and the pre-`2026.831` bare UUID string when reading plugin config or plugin state, and MUST report a config-repair signal to the settings UI when plugin config still holds a bare UUID so the UI re-mirrors it as a binding.
