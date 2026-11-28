@@ -234,6 +234,46 @@ The worker then signs a short-lived App JWT with that key and exchanges it for a
 
 The App needs the repository permissions for what the company does: at least Metadata (read), Contents (read), Issues and Pull requests (read and write); Checks (read and write) for check runs; Contents (write) only if agents publish branches. `assign_to_current_user` is not available in App mode, because GitHub does not let an App assign issues to itself.
 
+### Waking agents from GitHub App events
+
+With GitHub App authentication, GitHub can wake Paperclip agents directly, without syncing issues. GitHub sends the App's webhook deliveries to the plugin. Each delivery that matches one of the company's **event routes** wakes the route's agent through `agents.invoke`. That run has no Paperclip task, so it creates no assignments, blockers or recovery issues. The agent gets a short prompt with the event, repository, pull request or issue, head commit, labels and any comment text, and fetches the rest with the agent tools.
+
+To set it up, open **GitHub App events** in GitHub Sync settings:
+
+1. Copy the **Webhook URL** (`<paperclip origin>/api/plugins/paperclip-github-plugin/webhooks/github`) into the App's webhook settings on GitHub and turn the webhook on.
+2. Click **Generate secret**, paste the secret into the App's webhook secret on GitHub, and save. The secret is stored as a company secret.
+3. Subscribe the App to the events your routes use: Pull request, Issues, Issue comment, Pull request review, Pull request review comment, and Check suite and Workflow run for `ci_completed`.
+4. Write the routes as a JSON array and save.
+
+```json
+[
+  {
+    "id": "first-pass-review",
+    "event": "ci_completed",
+    "agentId": "<reviewer agent id>",
+    "repositories": ["micronaut-projects/*"],
+    "excludedLabels": ["risk-tier: t0"],
+    "instructions": "Run the AI first pass on this pull request."
+  },
+  { "id": "triage", "event": "issues", "agentId": "<triage agent id>" },
+  { "id": "ask", "event": "issue_comment", "agentId": "<reviewer agent id>" }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `event` | `pull_request`, `issues`, `issue_comment`, `pull_request_review`, `pull_request_review_comment`, or `ci_completed`. |
+| `actions` | GitHub actions that count. Defaults: `opened`, `reopened`, `ready_for_review`, `synchronize` for pull requests; `opened` for issues; `created` for comments; `submitted` for reviews. |
+| `repositories` | `owner/repo` or `owner/*`. Empty means every repository the App can see. |
+| `includeDrafts`, `includeBotAuthors` | Draft pull requests and bot-authored items are skipped unless set to `true`. |
+| `requiredLabels`, `excludedLabels`, `excludedAuthors` | Case-insensitive filters. |
+| `requireMention` | Comment and review events wake only when the text mentions `@<app slug>`. Defaults to `true`. |
+| `instructions` | Text appended to the prompt, up to 4,000 characters. |
+
+`ci_completed` fires when every check run on a pull request's head commit has finished, not counting the App's own checks, so a review can wait for CI. It comes from `check_suite` and `workflow_run` deliveries. Pull requests from forks are found through the commit. The prompt reports the overall result as `success` or `failure`.
+
+Every delivery's signature is checked against the company's webhook secret before anything in it is used. Only deliveries from the company's App installation are accepted. The App's own activity never wakes an agent. A redelivery, or several CI suites finishing on one commit, wakes each route once. A delivery with a bad signature is rejected and shows as failed in the App's delivery log.
+
 #### Sharing the token with Paperclip's own GitHub features
 
 GitHub Sync stores its token as a company secret named `github_sync_<company id>` and references it from plugin config. Paperclip's host-side GitHub features do not read that reference: `server/src/services/git-credentials.ts` resolves a company secret **by name**, probing `GITHUB_TOKEN`, `GH_TOKEN` and `PAPERCLIP_GITHUB_TOKEN` in that order. Those credentials back managed-checkout git authentication, the merged-PR confirmation sweep, the execution-workspace reaper's `merged_via_pr` detection, and the built-in GitHub external-object provider's liveness snapshots. Without one of those secrets those host features run unauthenticated and degrade on private repositories and GitHub rate limits.

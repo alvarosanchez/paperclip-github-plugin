@@ -22,9 +22,14 @@ export interface PluginConfigGitHubApp {
 
 export type PluginConfigGitHubApps = Record<string, PluginConfigGitHubApp>;
 
+/** Event routes as saved; the worker and the settings page validate them with github-webhooks.ts. */
+export type PluginConfigGitHubEventRoutes = Record<string, unknown[]>;
+
 export interface GitHubSyncPluginConfig extends Record<string, unknown> {
   githubAppsByCompanyId?: PluginConfigGitHubApps;
   githubAppPrivateKeyRefs?: PluginConfigGitHubTokenRefs;
+  githubWebhookSecretRefs?: PluginConfigGitHubTokenRefs;
+  githubEventRoutesByCompanyId?: PluginConfigGitHubEventRoutes;
   githubTokenRefs?: PluginConfigGitHubTokenRefs;
   paperclipBoardApiTokenRefs?: PluginConfigBoardTokenRefs;
   paperclipApiBaseUrl?: string;
@@ -35,6 +40,10 @@ export interface GitHubSyncPluginConfigPatch extends Record<string, unknown> {
   githubAppsByCompanyId?: Record<string, PluginConfigGitHubApp | null>;
   /** A `null` value removes that company's App private key ref. */
   githubAppPrivateKeyRefs?: Record<string, PluginConfigSecretRefInput | null>;
+  /** A `null` value removes that company's webhook secret ref. */
+  githubWebhookSecretRefs?: Record<string, PluginConfigSecretRefInput | null>;
+  /** A `null` value (or an empty list) removes that company's event routes. */
+  githubEventRoutesByCompanyId?: Record<string, unknown[] | null>;
   githubTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipBoardApiTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipApiBaseUrl?: string;
@@ -119,7 +128,7 @@ export function hasLegacyPluginSecretRefs(value: unknown): boolean {
     return false;
   }
 
-  return [value.githubTokenRefs, value.paperclipBoardApiTokenRefs, value.githubAppPrivateKeyRefs].some((refs) =>
+  return [value.githubTokenRefs, value.paperclipBoardApiTokenRefs, value.githubAppPrivateKeyRefs, value.githubWebhookSecretRefs].some((refs) =>
     isPlainRecord(refs)
     && Object.values(refs).some((secretRef) => !isPluginSecretRefBinding(secretRef) && Boolean(normalizeOptionalString(secretRef)))
   );
@@ -198,6 +207,28 @@ function mergeCompanyMap<T>(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+function normalizeEventRouteList(value: unknown): unknown[] | undefined {
+  return Array.isArray(value) && value.length > 0 ? value.filter((entry) => isPlainRecord(entry)) : undefined;
+}
+
+function normalizePluginConfigGitHubEventRoutes(value: unknown): PluginConfigGitHubEventRoutes | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const entries = Object.entries(value)
+    .map(([companyId, routes]) => {
+      const normalizedCompanyId = companyId.trim();
+      const normalizedRoutes = normalizeEventRouteList(routes);
+      return normalizedCompanyId && normalizedRoutes && normalizedRoutes.length > 0
+        ? [normalizedCompanyId, normalizedRoutes] as const
+        : null;
+    })
+    .filter((entry): entry is readonly [string, unknown[]] => entry !== null);
+
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   if (!isPlainRecord(value)) {
     return {};
@@ -209,6 +240,20 @@ export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
   const githubAppsByCompanyId = normalizePluginConfigGitHubApps(record.githubAppsByCompanyId);
   const githubAppPrivateKeyRefs = normalizeCompanySecretRefMap(record.githubAppPrivateKeyRefs);
+  const githubWebhookSecretRefs = normalizeCompanySecretRefMap(record.githubWebhookSecretRefs);
+  const githubEventRoutesByCompanyId = normalizePluginConfigGitHubEventRoutes(record.githubEventRoutesByCompanyId);
+
+  if (githubWebhookSecretRefs) {
+    record.githubWebhookSecretRefs = githubWebhookSecretRefs;
+  } else {
+    delete record.githubWebhookSecretRefs;
+  }
+
+  if (githubEventRoutesByCompanyId) {
+    record.githubEventRoutesByCompanyId = githubEventRoutesByCompanyId;
+  } else {
+    delete record.githubEventRoutesByCompanyId;
+  }
 
   if (githubAppsByCompanyId) {
     record.githubAppsByCompanyId = githubAppsByCompanyId;
@@ -256,7 +301,13 @@ export function mergePluginConfig(
   const patchGitHubTokenRefs = normalizePluginConfigGitHubTokenRefs(patch.githubTokenRefs);
   const currentBoardTokenRefs = normalizePluginConfigBoardTokenRefs(current.paperclipBoardApiTokenRefs);
   const patchBoardTokenRefs = normalizePluginConfigBoardTokenRefs(patch.paperclipBoardApiTokenRefs);
-  const { githubAppsByCompanyId: patchGitHubApps, githubAppPrivateKeyRefs: patchGitHubAppKeyRefs, ...restPatch } = patch;
+  const {
+    githubAppsByCompanyId: patchGitHubApps,
+    githubAppPrivateKeyRefs: patchGitHubAppKeyRefs,
+    githubWebhookSecretRefs: patchWebhookSecretRefs,
+    githubEventRoutesByCompanyId: patchEventRoutes,
+    ...restPatch
+  } = patch;
   const next = normalizePluginConfig({
     ...current,
     ...restPatch
@@ -282,6 +333,28 @@ export function mergePluginConfig(
     next.githubAppPrivateKeyRefs = mergedGitHubAppKeyRefs;
   } else {
     delete next.githubAppPrivateKeyRefs;
+  }
+
+  const mergedWebhookSecretRefs = mergeCompanyMap(
+    normalizeCompanySecretRefMap(current.githubWebhookSecretRefs),
+    patchWebhookSecretRefs,
+    normalizePluginSecretRefBinding
+  );
+  if (mergedWebhookSecretRefs) {
+    next.githubWebhookSecretRefs = mergedWebhookSecretRefs;
+  } else {
+    delete next.githubWebhookSecretRefs;
+  }
+
+  const mergedEventRoutes = mergeCompanyMap(
+    normalizePluginConfigGitHubEventRoutes(current.githubEventRoutesByCompanyId),
+    patchEventRoutes,
+    normalizeEventRouteList
+  );
+  if (mergedEventRoutes) {
+    next.githubEventRoutesByCompanyId = mergedEventRoutes;
+  } else {
+    delete next.githubEventRoutesByCompanyId;
   }
 
   if ('githubTokenRefs' in patch) {

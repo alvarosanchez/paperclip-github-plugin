@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import type { PaperclipPluginManifestV1 } from '@paperclipai/plugin-sdk';
 
 import { GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
+import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
 import {
   COMPANY_METRIC_API_ROUTE_KEY,
   COMPANY_METRIC_API_ROUTE_PATH,
@@ -64,11 +65,13 @@ export const manifest: PaperclipPluginManifestV1 = {
     'issue.comments.read',
     'issue.comments.create',
     'agents.read',
+    'agents.invoke',
     'jobs.schedule',
     'api.routes.register',
     'http.outbound',
     'secrets.read-ref',
-    'agent.tools.register'
+    'agent.tools.register',
+    'webhooks.receive'
   ],
   instanceConfigSchema: {
     type: 'object',
@@ -105,6 +108,21 @@ export const manifest: PaperclipPluginManifestV1 = {
         description: 'Company id to Paperclip secret reference for the GitHub App private key.',
         additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
       },
+      githubWebhookSecretRefs: {
+        type: 'object',
+        title: 'GitHub App Webhook Secrets',
+        description: 'Company id to Paperclip secret reference for the GitHub App webhook secret.',
+        additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
+      },
+      githubEventRoutesByCompanyId: {
+        type: 'object',
+        title: 'GitHub Event Routes',
+        description: 'Company id to the list of GitHub events that wake a Paperclip agent.',
+        additionalProperties: {
+          type: 'array',
+          items: { type: 'object' }
+        }
+      },
       paperclipApiBaseUrl: {
         type: 'string',
         title: 'Trusted Paperclip API Origin'
@@ -126,6 +144,13 @@ export const manifest: PaperclipPluginManifestV1 = {
       path: COMPANY_METRIC_API_ROUTE_PATH,
       auth: 'agent',
       capability: 'api.routes.register'
+    }
+  ],
+  webhooks: [
+    {
+      endpointKey: GITHUB_WEBHOOK_ENDPOINT_KEY,
+      displayName: 'GitHub App events',
+      description: 'Signed GitHub App webhook deliveries. Matching events wake the Paperclip agent named by an event route.'
     }
   ],
   tools: GITHUB_AGENT_TOOLS,

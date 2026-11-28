@@ -32275,3 +32275,176 @@ test('mergePluginConfig sets and removes GitHub App credentials per company', ()
   const unrelatedPatch = mergePluginConfig(withoutCompanyOneApp, { paperclipApiBaseUrl: 'https://paperclip.example.com/x' });
   assert.deepEqual(unrelatedPatch.githubAppsByCompanyId, withoutCompanyOneApp.githubAppsByCompanyId);
 });
+
+async function createGitHubWebhookHarness() {
+  const { generateKeyPairSync, createHmac } = await import('node:crypto');
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const harness = await createGitHubAgentToolHarness({
+    config: {
+      githubAppsByCompanyId: {
+        'company-1': { appId: '5956191', installationId: 186575759, slug: 'cliponaut' }
+      },
+      githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-ref' } },
+      githubWebhookSecretRefs: { 'company-1': { type: 'secret_ref', secretId: 'webhook-secret-ref' } },
+      githubEventRoutesByCompanyId: {
+        'company-1': [
+          { id: 'review', event: 'ci_completed', agentId: 'agent-reviewer', excludedLabels: ['risk-tier: T0'], instructions: 'Run the AI first pass.' },
+          { id: 'triage', event: 'issues', agentId: 'agent-triage' }
+        ]
+      }
+    }
+  });
+  harness.seed({
+    agents: [
+      createAgentFixture({ id: 'agent-reviewer', companyId: 'company-1', name: 'Reviewer' }),
+      createAgentFixture({ id: 'agent-triage', companyId: 'company-1', name: 'Triage' })
+    ]
+  });
+  harness.ctx.secrets.resolve = async (binding) =>
+    (binding as { secretId: string }).secretId === 'webhook-secret-ref' ? 'whsec-test' : privateKeyPem;
+  const invocations: Array<{ agentId: string; companyId: string; prompt: string; reason?: string }> = [];
+  harness.ctx.agents.invoke = async (agentId, companyId, opts) => {
+    invocations.push({ agentId, companyId, ...opts });
+    return { runId: `run-${invocations.length}` };
+  };
+  const deliver = (event: string, payload: Record<string, unknown>, options: { deliveryId?: string; secret?: string } = {}) => {
+    const rawBody = JSON.stringify({ installation: { id: 186575759 }, ...payload });
+    const signature = `sha256=${createHmac('sha256', options.secret ?? 'whsec-test').update(rawBody).digest('hex')}`;
+    return plugin.definition.onWebhook!({
+      endpointKey: 'github',
+      headers: {
+        'x-github-event': event,
+        'x-github-delivery': options.deliveryId ?? randomDeliveryId(),
+        'x-hub-signature-256': signature
+      },
+      rawBody,
+      requestId: 'request-1'
+    });
+  };
+  return { harness, invocations, deliver };
+}
+
+let webhookDeliveryCounter = 0;
+function randomDeliveryId(): string {
+  webhookDeliveryCounter += 1;
+  return `delivery-${webhookDeliveryCounter}`;
+}
+
+test('GitHub App webhooks wake the routed agent once per delivery and reject bad signatures', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness();
+  const issuePayload = {
+    action: 'opened',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'reporter' },
+    issue: { number: 88, title: 'NPE on startup', html_url: 'https://github.com/paperclipai/example-repo/issues/88', user: { login: 'reporter', type: 'User' }, labels: [] }
+  };
+
+  await deliver('ping', { zen: 'Design for failure.' });
+  await deliver('issues', issuePayload, { deliveryId: 'issue-delivery' });
+  await deliver('issues', issuePayload, { deliveryId: 'issue-delivery' });
+  await assert.rejects(deliver('issues', issuePayload, { secret: 'wrong' }), /signature did not match/);
+
+  assert.equal(invocations.length, 1, 'a redelivery does not wake the agent twice');
+  assert.equal(invocations[0].agentId, 'agent-triage');
+  assert.equal(invocations[0].companyId, 'company-1');
+  assert.equal(invocations[0].reason, 'github:issues.opened');
+  assert.match(invocations[0].prompt, /^GitHub event: issues\.opened\nRepository: paperclipai\/example-repo\nIssue: #88 /);
+});
+
+test('GitHub CI webhooks wake the reviewer once when every other check on the PR head has finished', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness();
+  const originalFetch = globalThis.fetch;
+  let testRunStatus = 'in_progress';
+  let labels = [{ name: 'type: bug' }];
+  let headSha = 'feedface';
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === `/repos/paperclipai/example-repo/commits/${headSha}/check-runs`) {
+      return jsonResponse({
+        total_count: 3,
+        check_runs: [
+          { name: 'build', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
+          { name: 'test', status: testRunStatus, conclusion: testRunStatus === 'completed' ? 'failure' : null, app: { slug: 'github-actions' } },
+          { name: 'AI first pass', status: 'queued', conclusion: null, app: { slug: 'cliponaut' } }
+        ]
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7') {
+      return jsonResponse({
+        number: 7,
+        state: 'open',
+        title: 'Fix bean lookup',
+        html_url: 'https://github.com/paperclipai/example-repo/pull/7',
+        draft: false,
+        user: { login: 'contributor', type: 'User' },
+        labels,
+        head: { sha: headSha },
+        base: { ref: 'main' }
+      });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  const ciPayload = {
+    action: 'completed',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'github-actions[bot]' },
+    check_suite: { head_sha: 'feedface', head_branch: 'fix', conclusion: 'success', pull_requests: [{ number: 7 }], app: { slug: 'github-actions' } }
+  };
+
+  try {
+    await deliver('check_suite', ciPayload);
+    assert.equal(invocations.length, 0, 'CI is still running');
+
+    testRunStatus = 'completed';
+    await deliver('check_suite', ciPayload);
+    await deliver('workflow_run', {
+      action: 'completed',
+      repository: { full_name: 'paperclipai/example-repo' },
+      workflow_run: { head_sha: 'feedface', head_branch: 'fix', conclusion: 'failure', pull_requests: [{ number: 7 }] }
+    });
+    assert.equal(invocations.length, 1, 'several suites finishing on one commit wake the reviewer once');
+    assert.equal(invocations[0].agentId, 'agent-reviewer');
+    assert.match(invocations[0].prompt, /GitHub event: ci_completed\.completed/);
+    assert.match(invocations[0].prompt, /CI: finished \(failure\)/);
+    assert.match(invocations[0].prompt, /Run the AI first pass\.$/);
+
+    await deliver('check_suite', {
+      ...ciPayload,
+      check_suite: { ...ciPayload.check_suite, app: { slug: 'cliponaut' } }
+    });
+    assert.equal(invocations.length, 1, 'the App\'s own check suite never triggers a review');
+
+    headSha = 'beefcafe';
+    labels = [{ name: 'risk-tier: T0' }];
+    await deliver('check_suite', { ...ciPayload, check_suite: { ...ciPayload.check_suite, head_sha: 'beefcafe' } });
+    assert.equal(invocations.length, 1, 'excluded labels skip the review');
+
+    labels = [{ name: 'type: bug' }];
+    await deliver('check_suite', { ...ciPayload, check_suite: { ...ciPayload.check_suite, head_sha: 'beefcafe' } });
+    assert.equal(invocations.length, 2, 'a new head commit is reviewed again');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('mergePluginConfig sets and removes webhook secrets and event routes per company', () => {
+  const withEvents = mergePluginConfig({}, {
+    githubWebhookSecretRefs: { 'company-1': 'webhook-ref-1' },
+    githubEventRoutesByCompanyId: { 'company-1': [{ event: 'issues', agentId: 'a' }] }
+  });
+  assert.deepEqual(withEvents.githubWebhookSecretRefs, { 'company-1': { type: 'secret_ref', secretId: 'webhook-ref-1' } });
+  assert.deepEqual(withEvents.githubEventRoutesByCompanyId, { 'company-1': [{ event: 'issues', agentId: 'a' }] });
+
+  const cleared = mergePluginConfig(withEvents, {
+    githubWebhookSecretRefs: { 'company-1': null },
+    githubEventRoutesByCompanyId: { 'company-1': null }
+  });
+  assert.equal(cleared.githubWebhookSecretRefs, undefined);
+  assert.equal(cleared.githubEventRoutesByCompanyId, undefined);
+});

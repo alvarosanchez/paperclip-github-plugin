@@ -16,11 +16,29 @@ import {
   type PluginApiRequestInput,
   type PluginApiResponse,
   type PluginPerformActionContext,
+  type PluginWebhookInput,
   type ToolResult,
   type ToolRunContext
 } from '@paperclipai/plugin-sdk';
 
 import { getGitHubAgentToolDeclaration, GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
+import {
+  describeGitHubCiCompletion,
+  describeGitHubEvent,
+  getGitHubWakeDedupeKey,
+  GITHUB_WEBHOOK_ENDPOINT_KEY,
+  isGitHubCiFinished,
+  matchGitHubEventRoutes,
+  normalizeGitHubEventRoutesLenient,
+  readGitHubWebhookHeaders,
+  renderGitHubEventPrompt,
+  summarizeGitHubCiConclusion,
+  type GitHubCheckRunSummary,
+  type GitHubCiCompletion,
+  type GitHubEventRoute,
+  type GitHubEventSubject
+} from './github-webhooks.ts';
+import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import {
   describeGitHubApp,
   GitHubInstallationTokenCache,
@@ -627,9 +645,13 @@ interface GitHubSyncSettings {
   updatedAt?: string;
 }
 
+type GitHubEventRoutesByCompanyId = Record<string, GitHubEventRoute[]>;
+
 interface GitHubSyncConfig {
   githubAppsByCompanyId?: GitHubAppsByCompanyId;
   githubAppPrivateKeyRefs?: GitHubTokenRefs;
+  githubWebhookSecretRefs?: GitHubTokenRefs;
+  githubEventRoutesByCompanyId?: GitHubEventRoutesByCompanyId;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   githubToken?: string;
@@ -3112,6 +3134,287 @@ function getConfiguredGitHubApp(
   const app = config.githubAppsByCompanyId?.[normalizedCompanyId];
   const privateKeyRef = normalizeSecretRef(config.githubAppPrivateKeyRefs?.[normalizedCompanyId]);
   return app && privateKeyRef ? { ...app, privateKeyRef, companyId: normalizedCompanyId } : undefined;
+}
+
+function normalizeGitHubEventRoutesByCompanyId(value: unknown): GitHubEventRoutesByCompanyId | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const entries = Object.entries(value)
+    .map(([companyId, routes]) => {
+      const normalizedCompanyId = normalizeCompanyId(companyId);
+      const normalizedRoutes = normalizeGitHubEventRoutesLenient(routes);
+      return normalizedCompanyId && normalizedRoutes.length > 0 ? [normalizedCompanyId, normalizedRoutes] as const : null;
+    })
+    .filter((entry): entry is readonly [string, GitHubEventRoute[]] => entry !== null);
+
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function getGitHubWebhookSecretRefConfigPath(companyId: string): string {
+  return `githubWebhookSecretRefs.${companyId}`;
+}
+
+const GITHUB_WEBHOOK_WAKES_SCOPE = {
+  scopeKind: 'instance' as const,
+  stateKey: 'paperclip-github-plugin-webhook-wakes'
+};
+const GITHUB_WEBHOOK_WAKE_HISTORY_LIMIT = 2000;
+/** Five pages of 100 check runs covers even the largest Micronaut build matrices. */
+const GITHUB_WEBHOOK_CHECK_RUN_PAGE_LIMIT = 5;
+const recentGitHubWebhookWakeKeys = new Set<string>();
+
+/**
+ * Records a wake key and reports whether it was new. Keys live in memory and in plugin state so
+ * GitHub redeliveries, retries after a restart, and several CI suites finishing on one commit
+ * wake an agent once.
+ */
+async function claimGitHubWebhookWake(ctx: PluginSetupContext, key: string): Promise<boolean> {
+  if (recentGitHubWebhookWakeKeys.has(key)) {
+    return false;
+  }
+  recentGitHubWebhookWakeKeys.add(key);
+
+  const saved = await ctx.state.get(GITHUB_WEBHOOK_WAKES_SCOPE);
+  const keys = isPlainRecord(saved) && Array.isArray(saved.keys)
+    ? saved.keys.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  if (keys.includes(key)) {
+    return false;
+  }
+  keys.push(key);
+  await ctx.state.set(GITHUB_WEBHOOK_WAKES_SCOPE, { keys: keys.slice(-GITHUB_WEBHOOK_WAKE_HISTORY_LIMIT) });
+  if (recentGitHubWebhookWakeKeys.size > GITHUB_WEBHOOK_WAKE_HISTORY_LIMIT) {
+    recentGitHubWebhookWakeKeys.delete(recentGitHubWebhookWakeKeys.values().next().value as string);
+  }
+  return true;
+}
+
+interface GitHubWebhookCompany {
+  companyId: string;
+  appSlug?: string;
+  routes: GitHubEventRoute[];
+}
+
+/**
+ * Finds the companies that use the App installation the delivery came from and whose webhook
+ * secret verifies the delivery's signature. The installation id only selects which secrets to try;
+ * nothing in the payload is trusted until a signature matches.
+ */
+async function resolveVerifiedGitHubWebhookCompanies(
+  ctx: PluginSetupContext,
+  installationId: number,
+  rawBody: string,
+  signature: string
+): Promise<{ companies: GitHubWebhookCompany[]; candidates: number }> {
+  const config = await getResolvedConfig(ctx);
+  const candidates = Object.entries(config.githubAppsByCompanyId ?? {})
+    .filter(([, app]) => app.installationId === installationId)
+    .map(([companyId, app]) => ({ companyId, app }));
+
+  const companies: GitHubWebhookCompany[] = [];
+  for (const { companyId, app } of candidates) {
+    const secretRef = normalizeSecretRef(config.githubWebhookSecretRefs?.[companyId]);
+    if (!secretRef) {
+      continue;
+    }
+    const secret = await resolvePluginSecret(ctx, secretRef, {
+      companyId,
+      configPath: getGitHubWebhookSecretRefConfigPath(companyId)
+    });
+    if (verifyGitHubWebhookSignature(rawBody, signature, secret.trim())) {
+      companies.push({
+        companyId,
+        ...(app.slug ? { appSlug: app.slug } : {}),
+        routes: config.githubEventRoutesByCompanyId?.[companyId] ?? []
+      });
+    }
+  }
+
+  return { companies, candidates: candidates.length };
+}
+
+async function resolveGitHubCiSubjects(
+  ctx: PluginSetupContext,
+  company: GitHubWebhookCompany,
+  ci: GitHubCiCompletion,
+  payload: Record<string, unknown>
+): Promise<GitHubEventSubject[]> {
+  if (company.appSlug && ci.appSlug === company.appSlug) {
+    return [];
+  }
+
+  const repository = requireRepositoryReference(`https://github.com/${ci.repository}`);
+  const octokit = await createGitHubToolOctokit(ctx, company.companyId, {
+    toolName: 'github_webhook',
+    repositoryUrl: repository.url
+  });
+  const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
+  const checkRuns: Awaited<ReturnType<typeof octokit.rest.checks.listForRef>>['data']['check_runs'] = [];
+  for (let page = 1; page <= GITHUB_WEBHOOK_CHECK_RUN_PAGE_LIMIT; page += 1) {
+    const { data } = await octokit.rest.checks.listForRef({
+      owner: repository.owner,
+      repo: repository.repo,
+      ref: ci.headSha,
+      filter: 'latest',
+      per_page: 100,
+      page,
+      headers
+    });
+    checkRuns.push(...data.check_runs);
+    if (checkRuns.length >= data.total_count || data.check_runs.length < 100) {
+      break;
+    }
+  }
+  const summaries: GitHubCheckRunSummary[] = checkRuns.map((run) => ({
+    name: run.name,
+    status: run.status,
+    conclusion: run.conclusion,
+    appSlug: run.app?.slug ?? undefined
+  }));
+  if (!isGitHubCiFinished(summaries, company.appSlug)) {
+    return [];
+  }
+
+  let pullRequestNumbers = ci.pullRequestNumbers;
+  if (pullRequestNumbers.length === 0) {
+    // Pull requests from forks are not listed on CI events; ask which open PRs have this head.
+    const associated = await octokit.rest.repos.listPullRequestsAssociatedWithCommit({
+      owner: repository.owner,
+      repo: repository.repo,
+      commit_sha: ci.headSha,
+      headers
+    });
+    pullRequestNumbers = associated.data
+      .filter((pullRequest) => pullRequest.state === 'open' && pullRequest.head?.sha === ci.headSha)
+      .map((pullRequest) => pullRequest.number);
+  }
+
+  const conclusion = summarizeGitHubCiConclusion(summaries, company.appSlug);
+  const subjects: GitHubEventSubject[] = [];
+  for (const number of pullRequestNumbers) {
+    const { data: pullRequest } = await octokit.rest.pulls.get({
+      owner: repository.owner,
+      repo: repository.repo,
+      pull_number: number,
+      headers
+    });
+    if (pullRequest.state !== 'open' || pullRequest.head.sha !== ci.headSha) {
+      continue;
+    }
+    const subject = describeGitHubEvent('pull_request', {
+      action: 'completed',
+      repository: payload.repository,
+      sender: payload.sender,
+      pull_request: pullRequest
+    });
+    if (subject) {
+      subjects.push({ ...subject, event: 'ci_completed', ci: { conclusion, source: ci.source } });
+    }
+  }
+  return subjects;
+}
+
+/**
+ * Handles one GitHub App webhook delivery: verify it, work out what it is about, and wake the
+ * agent of every matching route once. Throwing makes the host record a failed delivery, which
+ * GitHub shows on the App's delivery log, so only signature and configuration problems throw.
+ */
+async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhookInput): Promise<void> {
+  if (input.endpointKey !== GITHUB_WEBHOOK_ENDPOINT_KEY) {
+    throw new Error(`Unknown webhook endpoint "${input.endpointKey}".`);
+  }
+
+  const headers = readGitHubWebhookHeaders(input.headers);
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = input.parsedBody ?? JSON.parse(input.rawBody);
+    payload = isPlainRecord(parsed) ? parsed : {};
+  } catch {
+    throw new Error('GitHub webhook body is not JSON.');
+  }
+
+  const installationId = normalizeGitHubAppInstallationId(
+    isPlainRecord(payload.installation) ? payload.installation.id : undefined
+  );
+  if (!installationId) {
+    throw new Error('GitHub webhook delivery has no App installation. Deliveries must come from a GitHub App.');
+  }
+
+  const { companies, candidates } = await resolveVerifiedGitHubWebhookCompanies(
+    ctx,
+    installationId,
+    input.rawBody,
+    headers.signature
+  );
+  if (companies.length === 0) {
+    throw new Error(candidates === 0
+      ? `No company uses GitHub App installation ${installationId} with a webhook secret.`
+      : 'GitHub webhook signature did not match any saved webhook secret.');
+  }
+
+  if (headers.event === 'ping') {
+    ctx.logger.info('GitHub App webhook verified.', { installationId, companies: companies.map((company) => company.companyId) });
+    return;
+  }
+
+  const ci = describeGitHubCiCompletion(headers.event, payload);
+  const directSubject = ci ? undefined : describeGitHubEvent(headers.event, payload);
+  if (!ci && !directSubject) {
+    return;
+  }
+
+  for (const company of companies) {
+    const routes = company.routes.filter((route) => (ci ? route.event === 'ci_completed' : route.event !== 'ci_completed'));
+    if (routes.length === 0) {
+      continue;
+    }
+
+    let subjects: GitHubEventSubject[];
+    try {
+      subjects = ci ? await resolveGitHubCiSubjects(ctx, company, ci, payload) : [directSubject!];
+    } catch (error) {
+      ctx.logger.warn('GitHub webhook could not resolve the pull request for a CI event.', {
+        companyId: company.companyId,
+        repository: ci?.repository,
+        headSha: ci?.headSha,
+        error: getErrorMessage(error)
+      });
+      continue;
+    }
+
+    for (const subject of subjects) {
+      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug })) {
+        const key = `${company.companyId}|${getGitHubWakeDedupeKey(route, subject, headers.deliveryId || input.requestId)}`;
+        if (!await claimGitHubWebhookWake(ctx, key)) {
+          continue;
+        }
+        try {
+          const { runId } = await ctx.agents.invoke(route.agentId, company.companyId, {
+            prompt: renderGitHubEventPrompt(route, subject),
+            reason: `github:${subject.event}.${subject.action}`
+          });
+          ctx.logger.info('GitHub event woke an agent.', {
+            companyId: company.companyId,
+            route: route.id,
+            agentId: route.agentId,
+            repository: subject.repository,
+            number: subject.number,
+            event: `${subject.event}.${subject.action}`,
+            runId
+          });
+        } catch (error) {
+          ctx.logger.warn('GitHub event matched a route but the agent could not be woken.', {
+            companyId: company.companyId,
+            route: route.id,
+            agentId: route.agentId,
+            error: getErrorMessage(error)
+          });
+        }
+      }
+    }
+  }
 }
 
 const githubAppInstallationTokenCache = new GitHubInstallationTokenCache((input, init) => fetch(input, init));
@@ -5656,10 +5959,14 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
   const githubAppsByCompanyId = normalizeGitHubAppsByCompanyId(record.githubAppsByCompanyId);
   const githubAppPrivateKeyRefs = normalizeGitHubTokenRefs(record.githubAppPrivateKeyRefs);
+  const githubWebhookSecretRefs = normalizeGitHubTokenRefs(record.githubWebhookSecretRefs);
+  const githubEventRoutesByCompanyId = normalizeGitHubEventRoutesByCompanyId(record.githubEventRoutesByCompanyId);
 
   return {
     ...(githubAppsByCompanyId ? { githubAppsByCompanyId } : {}),
     ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
+    ...(githubWebhookSecretRefs ? { githubWebhookSecretRefs } : {}),
+    ...(githubEventRoutesByCompanyId ? { githubEventRoutesByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(githubToken ? { githubToken } : {}),
@@ -25258,6 +25565,12 @@ export const __testing = {
 };
 
 const plugin = definePlugin({
+  async onWebhook(input) {
+    if (!pluginRuntimeContext) {
+      throw new Error('GitHub Sync is still starting.');
+    }
+    await handleGitHubWebhook(pluginRuntimeContext, input);
+  },
   // GitHub Sync serves every company on the instance from one worker; Paperclip 2026.831 delivers
   // one company-scoped config per configured company and rejects that fan-out unless the plugin
   // declares it keys config by company.
@@ -25364,6 +25677,36 @@ const plugin = definePlugin({
     ctx.data.register('sync.toolbarState', async (input) => {
       const record = input && typeof input === 'object' ? input as Record<string, unknown> : {};
       return buildToolbarSyncState(ctx, record);
+    });
+
+    ctx.data.register('settings.githubWebhooks', async (input) => {
+      const record = input && typeof input === 'object' ? input as Record<string, unknown> : {};
+      const companyId = normalizeCompanyId(record.companyId);
+      if (!companyId) {
+        return { companyConfigured: false, appConfigured: false, webhookSecretConfigured: false, routes: [], agents: [] };
+      }
+      const [config, rawConfig] = await Promise.all([
+        getResolvedConfig(ctx, companyId),
+        readTrustedConfig(ctx, companyId)
+      ]);
+      const app = config.githubAppsByCompanyId?.[companyId];
+      const savedRoutes = readCompanyScopedConfigValue(rawConfig, 'githubEventRoutesByCompanyId', companyId);
+      let agents: Array<{ id: string; name: string; status?: string }> = [];
+      try {
+        agents = (await ctx.agents.list({ companyId, limit: 500 }))
+          .filter((agent) => agent.status !== 'terminated')
+          .map((agent) => ({ id: agent.id, name: agent.name, ...(agent.status ? { status: agent.status } : {}) }));
+      } catch {
+        agents = [];
+      }
+      return {
+        companyConfigured: true,
+        appConfigured: Boolean(getConfiguredGitHubApp(config, companyId)),
+        ...(app?.slug ? { appSlug: app.slug } : {}),
+        webhookSecretConfigured: Boolean(normalizeSecretRef(config.githubWebhookSecretRefs?.[companyId])),
+        routes: Array.isArray(savedRoutes) ? savedRoutes : [],
+        agents
+      };
     });
 
     ctx.data.register('settings.tokenPermissionAudit', async (input) => {
