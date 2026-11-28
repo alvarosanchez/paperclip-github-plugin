@@ -321,6 +321,7 @@ The plugin exposes GitHub workflow tools to Paperclip agents, including:
 - issue reads, comment reads, comment writes, metadata updates, native `completed`/`not_planned`/`duplicate` closure and `reopened` transitions, and `assign_to_current_user` assignment to the saved token owner
 - pull request creation, reads, updates, changed-file inspection, CI-check inspection, and asset upload for PR visual evidence
 - review-thread reads, replies, resolve and unresolve actions, and `request_pull_request_reviewers` reviewer requests
+- shared company memory: `remember_memory`, `recall_memories`, and `forget_memory`
 - review tools for an AI first-pass reviewer: `submit_pull_request_review`, `create_check_run`, `update_check_run`, `add_pull_request_labels`, and `remove_pull_request_labels`
 - organization-level GitHub Project search/listing and pull-request-to-project association
 
@@ -329,6 +330,8 @@ The plugin exposes GitHub workflow tools to Paperclip agents, including:
 Branch publication uses an isolated temporary bare repository backed by the selected trusted-workspace checkout's object database. It does not execute repository hooks, accept arbitrary refspecs, or honor repository-local remotes. An optional checkout path must resolve inside the issue execution workspace, while the selected target repository must be a canonical GitHub `owner/repo` reference. Publication rejects owner-qualified heads, base-branch targets, non-fast-forward updates, cross-project issues, mismatched local branch tips, and remote SHA mismatches.
 
 Optional `labels`, `userReviewers`, and `teamReviewers` are applied right after the pull request exists (for example the approved `type:` label and the linked issue author as reviewer). Those follow-up calls never undo the pull request: their outcome is reported in the result as `labels`, `requestedReviewers`, `requestedTeams`, or `warnings`. The tool also appends the new pull request to the issue's GitHub link record immediately, so the Paperclip issue card shows the linked pull request without waiting for the next sync. `update_pull_request` accepts a replacement `labels` set, and `get_issue` returns the issue `author`, all `participants` (author and distinct commenters with their repository association), and `reviewerCandidates` (non-bot owners, members, and collaborators among them) so agents can request the reporter and the maintainers who joined the discussion as reviewers.
+
+The memory tools give every agent in a company one shared notebook. A note has a topic, short content (up to 2,000 characters), optional tags, and either a repository (`owner/repo`) or company-wide scope. Saving the same repository and topic again replaces the note, and `forget_memory` removes it. `recall_memories` returns notes for a repository plus the company-wide ones. It ranks them by how many query words appear in the topic, tags and content, then by recency, and returns at most 25. No model call is involved. Notes are plugin entities scoped to the company, with up to 1,000 per company, and they are never visible to another company. Don't store secrets or personal data in them.
 
 `submit_pull_request_review` submits one review with an optional set of up to 50 inline comments on diff lines (`path`, `line`, optional `side`, and `startLine` for a range). The verdict is `COMMENT` (default) or `REQUEST_CHANGES`; `APPROVE` is rejected, so approval always stays with a human reviewer. The review summary carries the AI-authorship footer. `create_check_run` attaches a named check, such as `AI first pass`, to the pull request head commit (or an explicit `headSha`), and `update_check_run` moves it to `in_progress` or completes it with a conclusion and a `title`/`summary` output. Branch rules can require that check, which lets an agent gate a merge without approving it. GitHub only lets GitHub Apps write check runs, so these two tools need [GitHub App authentication](#authenticating-as-a-github-app); with a personal token they fail with an error that says so. `add_pull_request_labels` and `remove_pull_request_labels` change only the named labels, unlike `update_pull_request`, which replaces the whole set; removing a label the pull request does not have is reported in `notPresent` rather than failing.
 
@@ -349,9 +352,9 @@ Two details decide the recipe:
 - Plugin tools are dispatched with `providerType: "paperclip_plugin"` and carry **no connection id, no catalog entry id and no application id** (`server/src/services/tool-gateway.ts`). A profile entry with `selectorType: "connection"` or `"catalog_entry"` requires a non-null id at write time, so those selectors can never match a plugin tool.
 - The selectors that *can* match are `tool_name` (compared against the fully namespaced name, `paperclip-github-plugin:<tool>`) and `risk_level`. A profile with `defaultAction: "allow"` also matches everything.
 
-The recipe below uses explicit `tool_name` include entries for all 26 tools on a profile whose `defaultAction` stays `deny`, bound at **company** scope. That keeps the profile least-privilege and makes the grant auditable per tool.
+The recipe below uses explicit `tool_name` include entries for all 29 tools on a profile whose `defaultAction` stays `deny`, bound at **company** scope. That keeps the profile least-privilege and makes the grant auditable per tool.
 
-#### The 26 tool names
+#### The 29 tool names
 
 ```text
 paperclip-github-plugin:search_repository_items
@@ -379,6 +382,9 @@ paperclip-github-plugin:list_organization_projects
 paperclip-github-plugin:add_pull_request_to_project
 paperclip-github-plugin:upload_pull_request_asset
 paperclip-github-plugin:link_github_item
+paperclip-github-plugin:remember_memory
+paperclip-github-plugin:recall_memories
+paperclip-github-plugin:forget_memory
 paperclip-github-plugin:get_issue_interaction_summary
 ```
 

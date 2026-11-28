@@ -2212,6 +2212,9 @@ test('manifest declares GitHub agent tools and only the external metrics API rou
       'add_pull_request_to_project',
       'upload_pull_request_asset',
       'link_github_item',
+      'remember_memory',
+      'recall_memories',
+      'forget_memory',
       'get_issue_interaction_summary'
     ]
   );
@@ -32447,4 +32450,44 @@ test('mergePluginConfig sets and removes webhook secrets and event routes per co
   });
   assert.equal(cleared.githubWebhookSecretRefs, undefined);
   assert.equal(cleared.githubEventRoutesByCompanyId, undefined);
+});
+
+test('memory tools share notes across agents of a company and keep companies apart', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const agentA = { companyId: 'company-1', projectId: 'project-1', agentId: 'agent-a' };
+  const agentB = { companyId: 'company-1', projectId: 'project-1', agentId: 'agent-b' };
+
+  const saved = await harness.executeTool('remember_memory', {
+    repository: 'paperclipai/example-repo',
+    topic: 'Flaky test: HttpClientSpec',
+    content: 'Retries once on CI; not a regression.',
+    tags: ['ci']
+  }, agentA);
+  assert.ok(!saved.error, saved.error);
+  await harness.executeTool('remember_memory', { topic: 'Review style', content: 'Be brief.' }, agentA);
+
+  const recalled = await harness.executeTool('recall_memories', {
+    query: 'flaky',
+    repository: 'paperclipai/example-repo'
+  }, agentB);
+  assert.ok(!recalled.error, recalled.error);
+  assert.equal(recalled.content, '- [paperclipai/example-repo] Flaky test: HttpClientSpec: Retries once on CI; not a regression.');
+
+  const updated = await harness.executeTool('remember_memory', {
+    repository: 'paperclipai/example-repo',
+    topic: 'flaky test: httpclientspec',
+    content: 'Fixed in 4.9.2.'
+  }, agentB);
+  assert.equal((updated.data as { replaced: boolean }).replaced, true);
+
+  const otherCompany = await harness.executeTool('recall_memories', {}, { companyId: 'company-2', projectId: 'project-1', agentId: 'agent-c' });
+  assert.equal(otherCompany.content, 'No matching notes in the company memory.');
+
+  const forgotten = await harness.executeTool('forget_memory', {
+    repository: 'paperclipai/example-repo',
+    topic: 'Flaky test: HttpClientSpec'
+  }, agentB);
+  assert.equal((forgotten.data as { forgotten: boolean }).forgotten, true);
+  const remaining = await harness.executeTool('recall_memories', { repository: 'paperclipai/example-repo' }, agentA);
+  assert.equal(remaining.content, '- [company] Review style: Be brief.');
 });
