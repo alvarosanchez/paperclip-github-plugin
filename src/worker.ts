@@ -589,7 +589,7 @@ interface StatusTransitionCommentAnnotationInput {
   reason: string;
 }
 
-type AiAuthorshipFooterSubject = 'comment' | 'issue description' | 'pull request description';
+type AiAuthorshipFooterSubject = 'comment' | 'review' | 'issue description' | 'pull request description';
 
 type GitHubPullRequestStatusSnapshotCache = Map<string, GitHubPullRequestStatusSnapshot>;
 
@@ -18264,6 +18264,181 @@ function appendOptionalAiAuthorshipFooter(
   return `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}`;
 }
 
+type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES';
+
+interface PullRequestReviewCommentInput {
+  path: string;
+  line: number;
+  side: 'LEFT' | 'RIGHT';
+  start_line?: number;
+  start_side?: 'LEFT' | 'RIGHT';
+  body: string;
+}
+
+const PULL_REQUEST_REVIEW_MAX_INLINE_COMMENTS = 50;
+
+/** Agents may comment or request changes, never approve: approval stays with human reviewers. */
+function normalizePullRequestReviewEvent(value: unknown): PullRequestReviewEvent {
+  if (value === undefined || value === null || value === '') {
+    return 'COMMENT';
+  }
+  const normalized = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  if (normalized === 'COMMENT' || normalized === 'REQUEST_CHANGES') {
+    return normalized;
+  }
+  if (normalized === 'APPROVE') {
+    throw new Error('Agents cannot approve pull requests. Use COMMENT or REQUEST_CHANGES; approval stays with human reviewers.');
+  }
+  throw new Error('event must be COMMENT or REQUEST_CHANGES.');
+}
+
+function normalizeReviewCommentSide(value: unknown, fallback: 'LEFT' | 'RIGHT'): 'LEFT' | 'RIGHT' {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  if (value === 'LEFT' || value === 'RIGHT') {
+    return value;
+  }
+  throw new Error('Inline comment side must be LEFT or RIGHT.');
+}
+
+function normalizePullRequestReviewComments(value: unknown): PullRequestReviewCommentInput[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error('comments must be an array.');
+  }
+  if (value.length > PULL_REQUEST_REVIEW_MAX_INLINE_COMMENTS) {
+    throw new Error(`A review can carry at most ${PULL_REQUEST_REVIEW_MAX_INLINE_COMMENTS} inline comments.`);
+  }
+
+  return value.map((entry, index) => {
+    const record = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+    const path = normalizeOptionalToolString(record.path);
+    const line = normalizeToolPositiveInteger(record.line);
+    const body = typeof record.body === 'string' ? record.body.trim() : '';
+    if (!path || line === undefined || !body) {
+      throw new Error(`Inline comment ${index + 1} needs path, line, and a non-empty body.`);
+    }
+    const side = normalizeReviewCommentSide(record.side, 'RIGHT');
+    const startLine = normalizeToolPositiveInteger(record.startLine);
+    if (startLine !== undefined && startLine >= line) {
+      throw new Error(`Inline comment ${index + 1}: startLine must be before line.`);
+    }
+
+    return {
+      path,
+      line,
+      side,
+      ...(startLine !== undefined
+        ? { start_line: startLine, start_side: normalizeReviewCommentSide(record.startSide, side) }
+        : {}),
+      body
+    };
+  });
+}
+
+const CHECK_RUN_STATUSES = new Set(['queued', 'in_progress', 'completed']);
+const CHECK_RUN_CONCLUSIONS = new Set(['success', 'failure', 'neutral', 'cancelled', 'skipped', 'timed_out', 'action_required']);
+const CHECK_RUN_SUMMARY_MAX_LENGTH = 65535;
+
+interface CheckRunFields {
+  status?: 'queued' | 'in_progress' | 'completed';
+  conclusion?: 'success' | 'failure' | 'neutral' | 'cancelled' | 'skipped' | 'timed_out' | 'action_required';
+  completed_at?: string;
+  details_url?: string;
+  external_id?: string;
+  output?: { title: string; summary: string; text?: string };
+}
+
+function normalizeCheckRunFields(input: Record<string, unknown>, now: Date = new Date()): CheckRunFields {
+  const fields: CheckRunFields = {};
+  const status = normalizeOptionalToolString(input.status);
+  const conclusion = normalizeOptionalToolString(input.conclusion);
+  if (status !== undefined && !CHECK_RUN_STATUSES.has(status)) {
+    throw new Error('status must be queued, in_progress, or completed.');
+  }
+  if (conclusion !== undefined && !CHECK_RUN_CONCLUSIONS.has(conclusion)) {
+    throw new Error('conclusion must be one of success, failure, neutral, cancelled, skipped, timed_out, or action_required.');
+  }
+  if (conclusion !== undefined && status !== undefined && status !== 'completed') {
+    throw new Error('A conclusion can only be set when status is completed.');
+  }
+  if (status === 'completed' && conclusion === undefined) {
+    throw new Error('conclusion is required when status is completed.');
+  }
+  if (conclusion !== undefined) {
+    fields.status = 'completed';
+    fields.conclusion = conclusion as CheckRunFields['conclusion'];
+    fields.completed_at = now.toISOString();
+  } else if (status !== undefined) {
+    fields.status = status as CheckRunFields['status'];
+  }
+
+  const title = normalizeOptionalToolString(input.title);
+  const summary = typeof input.summary === 'string' && input.summary.trim() ? input.summary : undefined;
+  const text = typeof input.text === 'string' && input.text.trim() ? input.text : undefined;
+  if ((title === undefined) !== (summary === undefined)) {
+    throw new Error('title and summary must be provided together.');
+  }
+  if (text !== undefined && title === undefined) {
+    throw new Error('text requires title and summary.');
+  }
+  if (title !== undefined && summary !== undefined) {
+    if (summary.length > CHECK_RUN_SUMMARY_MAX_LENGTH || (text?.length ?? 0) > CHECK_RUN_SUMMARY_MAX_LENGTH) {
+      throw new Error(`summary and text are limited to ${CHECK_RUN_SUMMARY_MAX_LENGTH} characters each.`);
+    }
+    fields.output = { title, summary, ...(text !== undefined ? { text } : {}) };
+  }
+
+  const detailsUrl = normalizeOptionalToolString(input.detailsUrl);
+  if (detailsUrl !== undefined) {
+    if (!/^https?:\/\//i.test(detailsUrl)) {
+      throw new Error('detailsUrl must be an http(s) URL.');
+    }
+    fields.details_url = detailsUrl;
+  }
+  const externalId = normalizeOptionalToolString(input.externalId);
+  if (externalId !== undefined) {
+    fields.external_id = externalId;
+  }
+
+  return fields;
+}
+
+/** GitHub only lets GitHub Apps write check runs; a personal token gets a 403 that is easy to misread. */
+async function withCheckRunPermissionHint<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (getErrorStatus(error) === 403) {
+      throw new Error(`GitHub refused to write the check run (${getErrorMessage(error)}). Check runs can only be written when GitHub Sync authenticates as a GitHub App with the checks: write permission.`);
+    }
+    throw error;
+  }
+}
+
+function formatCheckRunResult(data: {
+  id: number;
+  name: string;
+  head_sha: string;
+  status: string;
+  conclusion?: string | null;
+  html_url?: string | null;
+  details_url?: string | null;
+}): Record<string, unknown> {
+  return {
+    id: data.id,
+    name: data.name,
+    headSha: data.head_sha,
+    status: data.status,
+    conclusion: data.conclusion ?? undefined,
+    url: data.html_url ?? undefined,
+    detailsUrl: data.details_url ?? undefined
+  };
+}
+
 async function fetchGitHubIssue(
   octokit: Octokit,
   repository: ParsedRepositoryReference,
@@ -23267,7 +23442,11 @@ const TRACKED_PULL_REQUEST_MUTATIONS = new Set([
   'update_pull_request',
   'request_pull_request_reviewers',
   'add_pull_request_to_project',
-  'upload_pull_request_asset'
+  'upload_pull_request_asset',
+  'submit_pull_request_review',
+  'create_check_run',
+  'add_pull_request_labels',
+  'remove_pull_request_labels'
 ]);
 
 async function resolveTrackedMutationRemote(
@@ -24632,6 +24811,214 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
           pullRequestNumber: target.pullRequestNumber,
           requestedReviewers: (response.data.requested_reviewers ?? []).map((reviewer) => reviewer?.login ?? '').filter(Boolean),
           requestedTeams: (response.data.requested_teams ?? []).map((team) => team?.slug ?? '').filter(Boolean)
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'submit_pull_request_review',
+    getGitHubAgentToolDeclaration('submit_pull_request_review'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'submit_pull_request_review', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const event = normalizePullRequestReviewEvent(input.event);
+      const comments = normalizePullRequestReviewComments(input.comments);
+      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'review', normalizeOptionalToolString(input.llmModel));
+      const commitId = normalizeOptionalToolString(input.commitId);
+      const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'submit_pull_request_review', target.repository);
+      const response = await octokit.rest.pulls.createReview({
+        owner: target.repository.owner,
+        repo: target.repository.repo,
+        pull_number: target.pullRequestNumber,
+        event,
+        body,
+        ...(commitId ? { commit_id: commitId } : {}),
+        ...(comments.length > 0 ? { comments } : {}),
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      });
+
+      return buildToolSuccessResult(
+        `Submitted a ${event === 'REQUEST_CHANGES' ? 'changes-requested' : 'comment'} review on pull request #${target.pullRequestNumber}${comments.length > 0 ? ` with ${comments.length} inline comment${comments.length === 1 ? '' : 's'}` : ''}.`,
+        {
+          repository: target.repository.url,
+          pullRequestNumber: target.pullRequestNumber,
+          review: {
+            id: response.data.id,
+            state: response.data.state,
+            url: response.data.html_url ?? undefined,
+            commitId: response.data.commit_id ?? undefined,
+            authorLogin: response.data.user?.login ?? undefined,
+            submittedAt: response.data.submitted_at ?? undefined,
+            inlineCommentCount: comments.length
+          }
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'create_check_run',
+    getGitHubAgentToolDeclaration('create_check_run'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'create_check_run', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const name = normalizeOptionalToolString(input.name);
+      if (!name) {
+        throw new Error('name is required.');
+      }
+      const fields = normalizeCheckRunFields(input);
+      const explicitHeadSha = normalizeOptionalToolString(input.headSha);
+      const hasPullRequestTarget = Boolean(normalizeOptionalToolString(input.paperclipIssueId))
+        || normalizeToolPositiveInteger(input.pullRequestNumber) !== undefined;
+      const target = hasPullRequestTarget
+        ? await resolveGitHubPullRequestToolTarget(ctx, runCtx, input)
+        : undefined;
+      const repository = target?.repository ?? await resolveGitHubToolRepository(ctx, runCtx, input);
+      if (!explicitHeadSha && !target) {
+        throw new Error('Provide headSha, pullRequestNumber, or paperclipIssueId.');
+      }
+      const octokit = await createAgentToolOctokit(runCtx, 'create_check_run', repository);
+      const headSha = explicitHeadSha ?? (await octokit.rest.pulls.get({
+        owner: repository.owner,
+        repo: repository.repo,
+        pull_number: target!.pullRequestNumber,
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      })).data.head.sha;
+      const response = await withCheckRunPermissionHint(() => octokit.rest.checks.create({
+        owner: repository.owner,
+        repo: repository.repo,
+        name,
+        head_sha: headSha,
+        ...fields,
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      }));
+
+      return buildToolSuccessResult(
+        `Created check run "${name}" (${response.data.status}${response.data.conclusion ? `, ${response.data.conclusion}` : ''}) on ${headSha.slice(0, 7)}.`,
+        {
+          repository: repository.url,
+          ...(target ? { pullRequestNumber: target.pullRequestNumber } : {}),
+          checkRun: formatCheckRunResult(response.data)
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'update_check_run',
+    getGitHubAgentToolDeclaration('update_check_run'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'update_check_run', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const checkRunId = normalizeToolPositiveInteger(input.checkRunId);
+      if (checkRunId === undefined) {
+        throw new Error('checkRunId is required.');
+      }
+      const fields = normalizeCheckRunFields(input);
+      if (Object.keys(fields).length === 0) {
+        throw new Error('Provide at least one field to update.');
+      }
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'update_check_run', repository);
+      const response = await withCheckRunPermissionHint(() => octokit.rest.checks.update({
+        owner: repository.owner,
+        repo: repository.repo,
+        check_run_id: checkRunId,
+        ...fields,
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      }));
+
+      return buildToolSuccessResult(
+        `Updated check run "${response.data.name}" (${response.data.status}${response.data.conclusion ? `, ${response.data.conclusion}` : ''}).`,
+        {
+          repository: repository.url,
+          checkRun: formatCheckRunResult(response.data)
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'add_pull_request_labels',
+    getGitHubAgentToolDeclaration('add_pull_request_labels'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'add_pull_request_labels', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const labels = normalizeToolStringArray(input.labels);
+      if (labels.length === 0) {
+        throw new Error('Provide at least one label.');
+      }
+      const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'add_pull_request_labels', target.repository);
+      const response = await octokit.rest.issues.addLabels({
+        owner: target.repository.owner,
+        repo: target.repository.repo,
+        issue_number: target.pullRequestNumber,
+        labels,
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      });
+
+      return buildToolSuccessResult(
+        `Added ${labels.join(', ')} to pull request #${target.pullRequestNumber}.`,
+        {
+          repository: target.repository.url,
+          pullRequestNumber: target.pullRequestNumber,
+          labels: response.data.map((label) => label.name)
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'remove_pull_request_labels',
+    getGitHubAgentToolDeclaration('remove_pull_request_labels'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'remove_pull_request_labels', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const labels = normalizeToolStringArray(input.labels);
+      if (labels.length === 0) {
+        throw new Error('Provide at least one label.');
+      }
+      const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'remove_pull_request_labels', target.repository);
+      const removed: string[] = [];
+      const notPresent: string[] = [];
+      for (const label of labels) {
+        try {
+          await octokit.rest.issues.removeLabel({
+            owner: target.repository.owner,
+            repo: target.repository.repo,
+            issue_number: target.pullRequestNumber,
+            name: label,
+            headers: {
+              'X-GitHub-Api-Version': GITHUB_API_VERSION
+            }
+          });
+          removed.push(label);
+        } catch (error) {
+          if (getErrorStatus(error) !== 404) {
+            throw error;
+          }
+          notPresent.push(label);
+        }
+      }
+
+      return buildToolSuccessResult(
+        removed.length > 0
+          ? `Removed ${removed.join(', ')} from pull request #${target.pullRequestNumber}.`
+          : `Pull request #${target.pullRequestNumber} had none of those labels.`,
+        {
+          repository: target.repository.url,
+          pullRequestNumber: target.pullRequestNumber,
+          removed,
+          notPresent
         }
       );
     })

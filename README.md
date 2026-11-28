@@ -281,6 +281,7 @@ The plugin exposes GitHub workflow tools to Paperclip agents, including:
 - issue reads, comment reads, comment writes, metadata updates, native `completed`/`not_planned`/`duplicate` closure and `reopened` transitions, and `assign_to_current_user` assignment to the saved token owner
 - pull request creation, reads, updates, changed-file inspection, CI-check inspection, and asset upload for PR visual evidence
 - review-thread reads, replies, resolve and unresolve actions, and `request_pull_request_reviewers` reviewer requests
+- review tools for an AI first-pass reviewer: `submit_pull_request_review`, `create_check_run`, `update_check_run`, `add_pull_request_labels`, and `remove_pull_request_labels`
 - organization-level GitHub Project search/listing and pull-request-to-project association
 
 `create_pull_request` is the single agent-facing delivery call for both branch publication and PR creation. The caller supplies the Paperclip issue id, a plain local branch name, the exact 40-character local branch-tip SHA, the base branch, and the PR metadata. The optional `repository` may select any GitHub repository, including one that is not mapped in Paperclip; if omitted, the issue project must have exactly one mapped repository. By default the tool uses the execution-workspace root as the local Git checkout. For general-purpose workspaces that contain several repositories, `workspaceRelativePath` selects a checkout below that trusted root, with realpath containment enforced. The trusted plugin worker verifies checkout ownership, resolves the issue's execution worktree and GitHub secret, verifies the checked-out branch, worktree HEAD, local branch tip, and base ancestry, publishes only that exact commit with a non-forcing refspec, reads the remote branch SHA back, and only then asks GitHub to create and link the PR. GitHub token permissions determine whether publication and PR creation are allowed. The credential is never returned to or injected into the calling agent.
@@ -288,6 +289,8 @@ The plugin exposes GitHub workflow tools to Paperclip agents, including:
 Branch publication uses an isolated temporary bare repository backed by the selected trusted-workspace checkout's object database. It does not execute repository hooks, accept arbitrary refspecs, or honor repository-local remotes. An optional checkout path must resolve inside the issue execution workspace, while the selected target repository must be a canonical GitHub `owner/repo` reference. Publication rejects owner-qualified heads, base-branch targets, non-fast-forward updates, cross-project issues, mismatched local branch tips, and remote SHA mismatches.
 
 Optional `labels`, `userReviewers`, and `teamReviewers` are applied right after the pull request exists (for example the approved `type:` label and the linked issue author as reviewer). Those follow-up calls never undo the pull request: their outcome is reported in the result as `labels`, `requestedReviewers`, `requestedTeams`, or `warnings`. The tool also appends the new pull request to the issue's GitHub link record immediately, so the Paperclip issue card shows the linked pull request without waiting for the next sync. `update_pull_request` accepts a replacement `labels` set, and `get_issue` returns the issue `author`, all `participants` (author and distinct commenters with their repository association), and `reviewerCandidates` (non-bot owners, members, and collaborators among them) so agents can request the reporter and the maintainers who joined the discussion as reviewers.
+
+`submit_pull_request_review` submits one review with an optional set of up to 50 inline comments on diff lines (`path`, `line`, optional `side`, and `startLine` for a range). The verdict is `COMMENT` (default) or `REQUEST_CHANGES`; `APPROVE` is rejected, so approval always stays with a human reviewer. The review summary carries the AI-authorship footer. `create_check_run` attaches a named check, such as `AI first pass`, to the pull request head commit (or an explicit `headSha`), and `update_check_run` moves it to `in_progress` or completes it with a conclusion and a `title`/`summary` output. Branch rules can require that check, which lets an agent gate a merge without approving it. GitHub only lets GitHub Apps write check runs, so these two tools need [GitHub App authentication](#authenticating-as-a-github-app); with a personal token they fail with an error that says so. `add_pull_request_labels` and `remove_pull_request_labels` change only the named labels, unlike `update_pull_request`, which replaces the whole set; removing a label the pull request does not have is reported in `notPresent` rather than failing.
 
 The call is ordered and retry-safe rather than a cross-system transaction: a published branch may remain if GitHub PR creation or Paperclip link persistence fails. On retry, the tool re-verifies and republishes the exact SHA, then recovers an already-open PR only when repository, head, base, and head SHA all match before repairing the link and metric. It never deletes a branch or closes a PR as automatic compensation.
 
@@ -306,9 +309,9 @@ Two details decide the recipe:
 - Plugin tools are dispatched with `providerType: "paperclip_plugin"` and carry **no connection id, no catalog entry id and no application id** (`server/src/services/tool-gateway.ts`). A profile entry with `selectorType: "connection"` or `"catalog_entry"` requires a non-null id at write time, so those selectors can never match a plugin tool.
 - The selectors that *can* match are `tool_name` (compared against the fully namespaced name, `paperclip-github-plugin:<tool>`) and `risk_level`. A profile with `defaultAction: "allow"` also matches everything.
 
-The recipe below uses explicit `tool_name` include entries for all 21 tools on a profile whose `defaultAction` stays `deny`, bound at **company** scope. That keeps the profile least-privilege and makes the grant auditable per tool.
+The recipe below uses explicit `tool_name` include entries for all 26 tools on a profile whose `defaultAction` stays `deny`, bound at **company** scope. That keeps the profile least-privilege and makes the grant auditable per tool.
 
-#### The 21 tool names
+#### The 26 tool names
 
 ```text
 paperclip-github-plugin:search_repository_items
@@ -327,6 +330,11 @@ paperclip-github-plugin:reply_to_review_thread
 paperclip-github-plugin:resolve_review_thread
 paperclip-github-plugin:unresolve_review_thread
 paperclip-github-plugin:request_pull_request_reviewers
+paperclip-github-plugin:submit_pull_request_review
+paperclip-github-plugin:create_check_run
+paperclip-github-plugin:update_check_run
+paperclip-github-plugin:add_pull_request_labels
+paperclip-github-plugin:remove_pull_request_labels
 paperclip-github-plugin:list_organization_projects
 paperclip-github-plugin:add_pull_request_to_project
 paperclip-github-plugin:upload_pull_request_asset

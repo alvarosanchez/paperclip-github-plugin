@@ -2203,6 +2203,11 @@ test('manifest declares GitHub agent tools and only the external metrics API rou
       'resolve_review_thread',
       'unresolve_review_thread',
       'request_pull_request_reviewers',
+      'submit_pull_request_review',
+      'create_check_run',
+      'update_check_run',
+      'add_pull_request_labels',
+      'remove_pull_request_labels',
       'list_organization_projects',
       'add_pull_request_to_project',
       'upload_pull_request_asset',
@@ -5730,6 +5735,235 @@ test('request_pull_request_reviewers sends user and team reviewers to GitHub', a
       team_reviewers: ['platform']
     });
     assert.equal((result.data as { requestedReviewers: string[] }).requestedReviewers[0], 'octocat');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('submit_pull_request_review posts a comment review with inline comments and the AI footer', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let reviewRequestBody: Record<string, unknown> | null = null;
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7/reviews' && init?.method === 'POST') {
+      reviewRequestBody = getJsonRequestBody(init);
+      return jsonResponse({
+        id: 99,
+        state: 'CHANGES_REQUESTED',
+        html_url: 'https://github.com/paperclipai/example-repo/pull/7#pullrequestreview-99',
+        commit_id: 'abc123',
+        user: { login: 'cliponaut[bot]' },
+        submitted_at: '2026-11-28T10:00:00Z'
+      });
+    }
+
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('submit_pull_request_review', {
+      pullRequestNumber: 7,
+      event: 'REQUEST_CHANGES',
+      body: 'One correctness issue.',
+      llmModel: 'gpt-6',
+      comments: [
+        { path: 'src/Foo.java', line: 12, body: 'This can be null.' },
+        { path: 'src/Bar.java', startLine: 3, line: 5, side: 'LEFT', body: 'Removed check.' }
+      ]
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+
+    assert.ok(!result.error, result.error);
+    assert.ok(reviewRequestBody);
+    const body = reviewRequestBody as Record<string, unknown>;
+    assert.equal(body.event, 'REQUEST_CHANGES');
+    assert.match(String(body.body), /^One correctness issue\.\n\n---\n###### .*This review was AI-generated using gpt-6$/);
+    assert.deepEqual(body.comments, [
+      { path: 'src/Foo.java', line: 12, side: 'RIGHT', body: 'This can be null.' },
+      { path: 'src/Bar.java', line: 5, side: 'LEFT', start_line: 3, start_side: 'LEFT', body: 'Removed check.' }
+    ]);
+    assert.equal((result.data as { review: { id: number } }).review.id, 99);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('submit_pull_request_review refuses to approve', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let calledGitHub = false;
+  globalThis.fetch = async () => {
+    calledGitHub = true;
+    throw new Error('GitHub must not be called.');
+  };
+
+  try {
+    const result = await harness.executeTool('submit_pull_request_review', {
+      pullRequestNumber: 7,
+      event: 'APPROVE',
+      body: 'Looks good.'
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+
+    assert.match(String(result.error), /cannot approve/i);
+    assert.equal(calledGitHub, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_check_run attaches the check to the pull request head and update_check_run completes it', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let createBody: Record<string, unknown> | null = null;
+  let updateBody: Record<string, unknown> | null = null;
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7' && (init?.method ?? 'GET') === 'GET') {
+      return jsonResponse({ number: 7, head: { sha: 'feedface1234' } });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/check-runs' && init?.method === 'POST') {
+      createBody = getJsonRequestBody(init);
+      return jsonResponse({
+        id: 501,
+        name: 'AI first pass',
+        head_sha: 'feedface1234',
+        status: 'in_progress',
+        conclusion: null,
+        html_url: 'https://github.com/paperclipai/example-repo/runs/501'
+      }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/check-runs/501' && init?.method === 'PATCH') {
+      updateBody = getJsonRequestBody(init);
+      return jsonResponse({
+        id: 501,
+        name: 'AI first pass',
+        head_sha: 'feedface1234',
+        status: 'completed',
+        conclusion: 'success',
+        html_url: 'https://github.com/paperclipai/example-repo/runs/501'
+      });
+    }
+
+    throw new Error(`Unexpected GitHub request: ${init?.method ?? 'GET'} ${url.toString()}`);
+  };
+
+  try {
+    const created = await harness.executeTool('create_check_run', {
+      pullRequestNumber: 7,
+      name: 'AI first pass',
+      status: 'in_progress'
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+    assert.ok(!created.error, created.error);
+    assert.deepEqual(createBody, { name: 'AI first pass', head_sha: 'feedface1234', status: 'in_progress' });
+    assert.equal((created.data as { checkRun: { id: number } }).checkRun.id, 501);
+
+    const updated = await harness.executeTool('update_check_run', {
+      checkRunId: 501,
+      conclusion: 'success',
+      title: 'No blocking findings',
+      summary: 'Reviewed 3 files.'
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+    assert.ok(!updated.error, updated.error);
+    const patch = updateBody as unknown as Record<string, unknown>;
+    assert.equal(patch.status, 'completed');
+    assert.equal(patch.conclusion, 'success');
+    assert.equal(typeof patch.completed_at, 'string');
+    assert.deepEqual(patch.output, { title: 'No blocking findings', summary: 'Reviewed 3 files.' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_check_run explains that personal tokens cannot write check runs', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/check-runs' && init?.method === 'POST') {
+      return jsonResponse({ message: 'You must authenticate via a GitHub App.' }, 403);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('create_check_run', {
+      headSha: 'feedface1234',
+      name: 'AI first pass'
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+    assert.match(String(result.error), /GitHub App/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('add_pull_request_labels and remove_pull_request_labels change only the named labels', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let addBody: Record<string, unknown> | null = null;
+  const removed: string[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/7/labels' && init?.method === 'POST') {
+      addBody = getJsonRequestBody(init);
+      return jsonResponse([{ name: 'ai-reviewed' }, { name: 'type: bug' }]);
+    }
+    const removeMatch = url.pathname.match(/^\/repos\/paperclipai\/example-repo\/issues\/7\/labels\/(.+)$/);
+    if (removeMatch && init?.method === 'DELETE') {
+      const name = decodeURIComponent(removeMatch[1]);
+      if (name === 'missing') {
+        return jsonResponse({ message: 'Label does not exist' }, 404);
+      }
+      removed.push(name);
+      return jsonResponse([]);
+    }
+    throw new Error(`Unexpected GitHub request: ${init?.method ?? 'GET'} ${url.toString()}`);
+  };
+
+  try {
+    const added = await harness.executeTool('add_pull_request_labels', {
+      pullRequestNumber: 7,
+      labels: ['ai-reviewed']
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+    assert.ok(!added.error, added.error);
+    assert.deepEqual(addBody, { labels: ['ai-reviewed'] });
+    assert.deepEqual((added.data as { labels: string[] }).labels, ['ai-reviewed', 'type: bug']);
+
+    const result = await harness.executeTool('remove_pull_request_labels', {
+      pullRequestNumber: 7,
+      labels: ['ai-review: pending', 'missing']
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+    assert.ok(!result.error, result.error);
+    assert.deepEqual(removed, ['ai-review: pending']);
+    assert.deepEqual(result.data, {
+      repository: 'https://github.com/paperclipai/example-repo',
+      pullRequestNumber: 7,
+      removed: ['ai-review: pending'],
+      notPresent: ['missing']
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
