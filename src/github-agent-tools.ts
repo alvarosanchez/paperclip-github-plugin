@@ -70,6 +70,49 @@ const pullRequestTargetSchema = {
   ]
 } as const;
 
+const checkRunUpdateProperties = {
+  status: {
+    type: 'string',
+    enum: ['queued', 'in_progress', 'completed'],
+    description: 'Check status. Setting conclusion implies completed.'
+  },
+  conclusion: {
+    type: 'string',
+    enum: ['success', 'failure', 'neutral', 'cancelled', 'skipped', 'timed_out', 'action_required'],
+    description: 'Required when status is completed.'
+  },
+  title: {
+    type: 'string',
+    description: 'Short output title. Requires summary.'
+  },
+  summary: {
+    type: 'string',
+    description: 'Markdown output summary, up to 65535 characters. Requires title.'
+  },
+  text: {
+    type: 'string',
+    description: 'Optional longer Markdown output details.'
+  },
+  detailsUrl: {
+    type: 'string',
+    description: 'Optional link shown as the check details, such as the Paperclip issue.'
+  },
+  externalId: {
+    type: 'string',
+    description: 'Optional caller reference stored on the check run.'
+  }
+} as const;
+
+const pullRequestLabelsProperty = {
+  type: 'array',
+  minItems: 1,
+  items: {
+    type: 'string',
+    minLength: 1
+  },
+  description: 'Label names.'
+} as const;
+
 const organizationProjectTargetSchema = {
   anyOf: [
     {
@@ -544,6 +587,162 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           required: ['pullRequestNumber', 'teamReviewers']
         }
       ]
+    }
+  },
+  {
+    name: 'submit_pull_request_review',
+    displayName: 'Submit Pull Request Review',
+    description: 'Submit a pull request review as COMMENT or REQUEST_CHANGES, optionally with inline comments on changed lines. Approving is not supported: approval stays with human reviewers. Provide only the human-facing body; the plugin appends the required AI-authorship footer and includes llmModel when supplied.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['body'],
+      ...pullRequestTargetSchema,
+      properties: {
+        repository: repositoryProperty,
+        pullRequestNumber: pullRequestNumberProperty,
+        paperclipIssueId: paperclipIssueIdProperty,
+        event: {
+          type: 'string',
+          enum: ['COMMENT', 'REQUEST_CHANGES'],
+          description: 'Review verdict. Defaults to COMMENT. APPROVE is deliberately not accepted.'
+        },
+        body: {
+          type: 'string',
+          minLength: 1,
+          description: 'Review summary without the AI footer.'
+        },
+        commitId: {
+          type: 'string',
+          description: 'Optional head commit SHA the review applies to. GitHub rejects inline comments when this does not match the reviewed diff; omit to review the current head.'
+        },
+        comments: {
+          type: 'array',
+          maxItems: 50,
+          description: 'Optional inline comments. Each one targets a line of the pull request diff.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path', 'line', 'body'],
+            properties: {
+              path: {
+                type: 'string',
+                description: 'File path relative to the repository root.'
+              },
+              line: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Line in the file the comment applies to (the last line for a multi-line comment).'
+              },
+              side: {
+                type: 'string',
+                enum: ['LEFT', 'RIGHT'],
+                description: 'RIGHT for added or unchanged lines (default), LEFT for deleted lines.'
+              },
+              startLine: {
+                type: 'integer',
+                minimum: 1,
+                description: 'First line of a multi-line comment.'
+              },
+              startSide: {
+                type: 'string',
+                enum: ['LEFT', 'RIGHT'],
+                description: 'Side of startLine. Defaults to side.'
+              },
+              body: {
+                type: 'string',
+                minLength: 1,
+                description: 'Inline comment text.'
+              }
+            }
+          }
+        },
+        llmModel: llmModelProperty
+      }
+    }
+  },
+  {
+    name: 'create_check_run',
+    displayName: 'Create Check Run',
+    description: 'Create a GitHub check run on a pull request head commit, for example an "AI first pass" check that branch rules can require. Requires GitHub App authentication: GitHub does not let personal tokens write check runs.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['name'],
+      anyOf: [
+        { required: ['paperclipIssueId'] },
+        { required: ['pullRequestNumber'] },
+        { required: ['headSha'] }
+      ],
+      properties: {
+        repository: repositoryProperty,
+        pullRequestNumber: pullRequestNumberProperty,
+        paperclipIssueId: paperclipIssueIdProperty,
+        headSha: {
+          type: 'string',
+          description: 'Commit SHA to attach the check to. Defaults to the pull request head commit.'
+        },
+        name: {
+          type: 'string',
+          minLength: 1,
+          description: 'Check name shown on the pull request, such as "AI first pass".'
+        },
+        ...checkRunUpdateProperties
+      }
+    }
+  },
+  {
+    name: 'update_check_run',
+    displayName: 'Update Check Run',
+    description: 'Update a check run created by create_check_run: move it to in_progress, or complete it with a conclusion and summary. Requires GitHub App authentication.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['checkRunId'],
+      properties: {
+        repository: repositoryProperty,
+        paperclipIssueId: paperclipIssueIdProperty,
+        checkRunId: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Check run id returned by create_check_run.'
+        },
+        ...checkRunUpdateProperties
+      }
+    }
+  },
+  {
+    name: 'add_pull_request_labels',
+    displayName: 'Add Pull Request Labels',
+    description: 'Add labels to a pull request without touching its other labels.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['labels'],
+      ...pullRequestTargetSchema,
+      properties: {
+        repository: repositoryProperty,
+        pullRequestNumber: pullRequestNumberProperty,
+        paperclipIssueId: paperclipIssueIdProperty,
+        labels: pullRequestLabelsProperty
+      }
+    }
+  },
+  {
+    name: 'remove_pull_request_labels',
+    displayName: 'Remove Pull Request Labels',
+    description: 'Remove labels from a pull request. Labels the pull request does not have are ignored.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['labels'],
+      ...pullRequestTargetSchema,
+      properties: {
+        repository: repositoryProperty,
+        pullRequestNumber: pullRequestNumberProperty,
+        paperclipIssueId: paperclipIssueIdProperty,
+        labels: pullRequestLabelsProperty
+      }
     }
   },
   {
