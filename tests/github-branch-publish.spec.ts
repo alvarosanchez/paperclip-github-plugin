@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import type { Octokit } from '@octokit/rest';
 
-import { assertAgentBranch, normalizeAgentBranchFiles, pushAgentBranchFiles } from '../src/github-branch-publish.ts';
+import { assertAgentBranch, getAgentBranchPrefix, normalizeAgentBranchFiles, pushAgentBranchFiles } from '../src/github-branch-publish.ts';
 
 interface FakeTreeEntry { path: string; mode: string; type: string; sha: string }
 
@@ -67,6 +67,21 @@ test('agent branches must sit under agent/ and be safe ref names', () => {
   for (const branch of ['main', 'agent/', 'agent/../main', 'agent/x.lock', 'agent/a b', 'agents/x', 'agent/x/']) {
     assert.throws(() => assertAgentBranch(branch), /agent\//, branch);
   }
+});
+
+test('an App names the agent branch prefix, and only branches under the given prefixes are accepted', async () => {
+  assert.equal(getAgentBranchPrefix('cliponaut'), 'cliponaut/');
+  assert.equal(getAgentBranchPrefix('CliPonaut'), 'cliponaut/');
+  assert.equal(getAgentBranchPrefix(undefined), 'agent/');
+  assert.equal(getAgentBranchPrefix('../x'), 'agent/');
+  assert.equal(assertAgentBranch('cliponaut/issue-12', 'branch', ['cliponaut/']), 'cliponaut/issue-12');
+  assert.throws(() => assertAgentBranch('agent/issue-12', 'branch', ['cliponaut/']), /under cliponaut\//);
+  assert.equal(assertAgentBranch('agent/repro-1', 'branch', ['cliponaut/', 'agent/']), 'agent/repro-1');
+
+  const { octokit } = fakeOctokit({ refs: { main: 'base-sha' }, trees: { 'tree-of-base-sha': ROOT_TREE } });
+  const input = { owner: 'o', repo: 'r', baseBranch: 'main', message: 'm', files: [{ path: 'a', content: 'a' }], branchPrefix: 'cliponaut/' };
+  await assert.rejects(pushAgentBranchFiles(octokit, { ...input, branch: 'agent/issue-12' }), /under cliponaut\//);
+  assert.equal((await pushAgentBranchFiles(octokit, { ...input, branch: 'cliponaut/issue-12' })).branch, 'cliponaut/issue-12');
 });
 
 test('files must stay inside the repository and away from CI definitions', () => {

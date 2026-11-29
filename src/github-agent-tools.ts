@@ -823,7 +823,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'push_branch_files',
     displayName: 'Push Branch Files',
-    description: `Commit file changes to an ${GITHUB_AGENT_BRANCH_PREFIX}* branch as the GitHub App, creating the branch from baseBranch when it does not exist. Refuses other branches, paths outside the repository and .github/workflows.`,
+    description: `Commit file changes to one of your agent branches ('<app slug>/*' when the plugin uses a GitHub App, else '${GITHUB_AGENT_BRANCH_PREFIX}*') as the GitHub App, creating the branch from baseBranch when it does not exist. Refuses other branches, paths outside the repository and .github/workflows.`,
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -832,7 +832,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         repository: repositoryProperty,
         branch: {
           type: 'string',
-          description: `Branch to push to. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}, for example ${GITHUB_AGENT_BRANCH_PREFIX}issue-123.`
+          description: `Branch to push to. Must start with the agent branch prefix: '<app slug>/' with a GitHub App (for example cliponaut/issue-123), else ${GITHUB_AGENT_BRANCH_PREFIX}.`
         },
         baseBranch: {
           type: 'string',
@@ -868,14 +868,14 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'create_pull_request',
     displayName: 'Create Pull Request',
-    description: `Open a pull request from an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the same repository.`,
+    description: `Open a pull request from one of your agent branches ('<app slug>/*', else '${GITHUB_AGENT_BRANCH_PREFIX}*') of the same repository.`,
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['repository', 'head', 'base', 'title', 'body'],
       properties: {
         repository: repositoryProperty,
-        head: { type: 'string', description: `Branch with the changes. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}.` },
+        head: { type: 'string', description: `Branch with the changes. Must start with the agent branch prefix ('<app slug>/', else ${GITHUB_AGENT_BRANCH_PREFIX}).` },
         base: { type: 'string', description: 'Branch to merge into.' },
         title: { type: 'string', minLength: 1 },
         body: { type: 'string', minLength: 1, description: 'Pull request description.' },
@@ -888,21 +888,21 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'delete_agent_branch',
     displayName: 'Delete Agent Branch',
-    description: `Delete an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the repository that is no longer needed, such as a reproduction that did not reproduce or a fix that was abandoned, so no branches are left behind. Refuses other branches and a branch that an open pull request uses. Deleting a branch that is already gone succeeds.`,
+    description: `Delete one of your agent branches ('<app slug>/*', else '${GITHUB_AGENT_BRANCH_PREFIX}*'; legacy '${GITHUB_AGENT_BRANCH_PREFIX}*' branches are accepted too) of the repository that is no longer needed, such as a reproduction that did not reproduce or a fix that was abandoned, so no branches are left behind. Refuses other branches and a branch that an open pull request uses. Deleting a branch that is already gone succeeds.`,
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['repository', 'branch'],
       properties: {
         repository: repositoryProperty,
-        branch: { type: 'string', description: `Branch to delete. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}.` }
+        branch: { type: 'string', description: `Branch to delete. Must start with the agent branch prefix or ${GITHUB_AGENT_BRANCH_PREFIX}.` }
       }
     }
   },
   {
     name: 'run_in_sandbox',
     displayName: 'Run In Build Sandbox',
-    description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to an agent/* branch first; the sandbox runs what is on GitHub.',
+    description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to one of your agent branches first; the sandbox runs what is on GitHub.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
