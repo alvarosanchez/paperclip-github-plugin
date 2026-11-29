@@ -47,6 +47,7 @@ import {
   buildGitHubBacklogQueries,
   explainGitHubBacklogMismatch,
   isGitHubBacklogRouteWithoutScope,
+  isGitHubBacklogItemDue,
   readGitHubBacklogState,
   rememberGitHubBacklogWake
 } from './github-backlog.ts';
@@ -1910,7 +1911,7 @@ async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date())
             }
             const repositoryName = String(item.repository_url ?? '').replace(/^https:\/\/api\.github\.com\/repos\//, '').toLowerCase();
             const itemKey = `${repositoryName}#${String(item.number)}`;
-            if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+$/.test(itemKey) || state.woken[route.id]?.includes(itemKey)) {
+            if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+$/.test(itemKey) || !isGitHubBacklogItemDue(state, route, itemKey)) {
               continue;
             }
             let subject: GitHubEventSubject | undefined;
@@ -1924,7 +1925,7 @@ async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date())
               continue;
             }
             // CI wakes share the webhook's per-commit key, so a commit is never reviewed twice.
-            const key = `${companyId}|${route.event === 'ci_completed' ? getGitHubWakeDedupeKey(route, subject, GITHUB_BACKLOG_ACTION) : `backlog|${route.id}|${itemKey}`}`;
+            const key = `${companyId}|${route.event === 'ci_completed' ? getGitHubWakeDedupeKey(route, subject, GITHUB_BACKLOG_ACTION) : `backlog|${route.id}|${itemKey}${route.backlogRetryAfterDays ? `|${state.day}` : ''}`}`;
             if (!await claimGitHubWebhookWake(ctx, key)) {
               rememberGitHubBacklogWake(state, route.id, itemKey);
               state.counts[route.id] -= 1;

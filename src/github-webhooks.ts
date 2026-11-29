@@ -36,6 +36,7 @@ const COMMENT_EVENTS = new Set<GitHubRouteEvent>(['issue_comment', 'pull_request
 const LABEL_EVENTS = new Set<GitHubRouteEvent>(['issues', 'pull_request']);
 const MAX_WAKES_PER_EXTERNAL_AUTHOR_PER_DAY = 1000;
 const MAX_BACKLOG_PER_DAY = 20;
+const MAX_BACKLOG_RETRY_AFTER_DAYS = 30;
 
 /**
  * Who a person is to the repository, from GitHub's `author_association`. Owners, organization
@@ -85,6 +86,12 @@ export interface GitHubEventRoute {
    * already match the route but arrived before it existed (the backlog), newest first, each once.
    */
   backlogPerDay?: number;
+  /**
+   * `issues` routes with `backlogPerDay`: an item the backlog already woke is offered again after
+   * this many days while it still matches the route, so work an agent could not finish (a failed
+   * build sandbox, say) comes back instead of staying stuck. Unset: each item once.
+   */
+  backlogRetryAfterDays?: number;
   /** At most this many wakes a day for each external author (by UTC day). No limit when unset. */
   maxWakesPerExternalAuthorPerDay?: number;
   instructions?: string;
@@ -196,6 +203,17 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       }
       backlogPerDay = perDay;
     }
+    let backlogRetryAfterDays: number | undefined;
+    if (record.backlogRetryAfterDays !== undefined && record.backlogRetryAfterDays !== null) {
+      const days = record.backlogRetryAfterDays;
+      if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > MAX_BACKLOG_RETRY_AFTER_DAYS) {
+        throw new Error(`${label}: backlogRetryAfterDays must be a whole number from 1 to ${MAX_BACKLOG_RETRY_AFTER_DAYS}.`);
+      }
+      if (routeEvent !== 'issues' || backlogPerDay === undefined) {
+        throw new Error(`${label}: backlogRetryAfterDays applies to issues routes with backlogPerDay only.`);
+      }
+      backlogRetryAfterDays = days;
+    }
     if (record.ownPullRequestsOnly === true && routeEvent === 'issues') {
       throw new Error(`${label}: ownPullRequestsOnly applies to pull request events, not issues.`);
     }
@@ -233,6 +251,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       handoffLabels,
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       ...(backlogPerDay ? { backlogPerDay } : {}),
+      ...(backlogRetryAfterDays ? { backlogRetryAfterDays } : {}),
       ...(maxWakesPerExternalAuthorPerDay ? { maxWakesPerExternalAuthorPerDay } : {}),
       ...(instructions ? { instructions } : {})
     };

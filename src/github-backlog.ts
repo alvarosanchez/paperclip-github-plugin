@@ -1,7 +1,8 @@
 /**
  * The backlog drip: routes only wake on new events, so items that were already open when a route
  * was added never reach its agent. A route with `backlogPerDay` gets, each UTC day, at most that
- * many of those items, newest first, each once. The items still go through the route's own filters.
+ * many of those items, newest first, each once (or again after `backlogRetryAfterDays` while it
+ * still matches). The items still go through the route's own filters.
  */
 import {
   explainGitHubRouteMismatch,
@@ -95,8 +96,31 @@ export function readGitHubBacklogState(value: unknown, day: string): GitHubBackl
   return { day, counts, woken };
 }
 
+/** Entries are `<item>@<UTC day>`; entries from before retries were recorded have no day. */
+function backlogEntryItem(entry: string): string {
+  const at = entry.lastIndexOf('@');
+  return at > 0 && /^\d{4}-\d{2}-\d{2}$/.test(entry.slice(at + 1)) ? entry.slice(0, at) : entry;
+}
+
+function backlogEntryDay(entry: string): string | undefined {
+  const at = entry.lastIndexOf('@');
+  const day = at > 0 ? entry.slice(at + 1) : '';
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : undefined;
+}
+
+/** Whether the backlog may wake the route for this item today. */
+export function isGitHubBacklogItemDue(state: GitHubBacklogState, route: GitHubEventRoute, item: string): boolean {
+  const entry = [...(state.woken[route.id] ?? [])].reverse().find((candidate) => backlogEntryItem(candidate) === item);
+  if (entry === undefined) return true;
+  if (!route.backlogRetryAfterDays) return false;
+  const day = backlogEntryDay(entry);
+  if (!day) return true;
+  const elapsed = (Date.parse(`${state.day}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000;
+  return elapsed >= route.backlogRetryAfterDays;
+}
+
 export function rememberGitHubBacklogWake(state: GitHubBacklogState, routeId: string, item: string): void {
-  const items = [...(state.woken[routeId] ?? []).filter((entry) => entry !== item), item];
+  const items = [...(state.woken[routeId] ?? []).filter((entry) => backlogEntryItem(entry) !== item), `${item}@${state.day}`];
   state.woken[routeId] = items.slice(-GITHUB_BACKLOG_MEMORY_PER_ROUTE);
   state.counts[routeId] = (state.counts[routeId] ?? 0) + 1;
 }

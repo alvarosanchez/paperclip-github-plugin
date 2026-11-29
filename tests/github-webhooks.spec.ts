@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import test from 'node:test';
 
 import { verifyGitHubWebhookSignature } from '../src/github-webhook-signature.ts';
+import { isGitHubBacklogItemDue, readGitHubBacklogState, rememberGitHubBacklogWake } from '../src/github-backlog.ts';
 import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
@@ -317,6 +318,35 @@ test('ownPullRequestsOnly routes wake only for pull requests the App opened', ()
   assert.equal(explainGitHubRouteMismatch(commentRoute, comment({ login: 'contributor' }, 'maintainer'), context), 'not_own_pull_request');
 
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', ownPullRequestsOnly: true }]), /not issues/);
+});
+
+test('backlogRetryAfterDays needs an issues route with backlogPerDay and is 1 to 30 days', () => {
+  assert.equal(normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2, backlogRetryAfterDays: 3 }])[0].backlogRetryAfterDays, 3);
+  assert.equal(normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2 }])[0].backlogRetryAfterDays, undefined);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogRetryAfterDays: 3 }]), /issues routes with backlogPerDay only/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2, backlogRetryAfterDays: 3 }]), /issues routes with backlogPerDay only/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2, backlogRetryAfterDays: 31 }]), /from 1 to 30/);
+});
+
+test('a backlog item is due once, or again after backlogRetryAfterDays', () => {
+  const [once] = normalizeGitHubEventRoutes([{ id: 'r', event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2 }]);
+  const [retry] = normalizeGitHubEventRoutes([{ id: 'r', event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 2, backlogRetryAfterDays: 3 }]);
+  const state = readGitHubBacklogState({}, '2026-11-29');
+  assert.equal(isGitHubBacklogItemDue(state, retry, 'o/r#1'), true);
+  rememberGitHubBacklogWake(state, 'r', 'o/r#1');
+  assert.deepEqual(state.woken.r, ['o/r#1@2026-11-29']);
+  assert.equal(isGitHubBacklogItemDue(state, once, 'o/r#1'), false);
+  assert.equal(isGitHubBacklogItemDue(state, retry, 'o/r#1'), false);
+  const later = readGitHubBacklogState(state, '2026-12-01');
+  assert.equal(isGitHubBacklogItemDue(later, retry, 'o/r#1'), false, 'two days later');
+  const due = readGitHubBacklogState(state, '2026-12-02');
+  assert.equal(isGitHubBacklogItemDue(due, retry, 'o/r#1'), true, 'three days later');
+  assert.equal(isGitHubBacklogItemDue(due, once, 'o/r#1'), false, 'without retries an item is woken once');
+  rememberGitHubBacklogWake(due, 'r', 'o/r#1');
+  assert.deepEqual(due.woken.r, ['o/r#1@2026-12-02'], 'one entry per item');
+  const legacy = readGitHubBacklogState({ woken: { r: ['o/r#2'] } }, '2026-11-29');
+  assert.equal(isGitHubBacklogItemDue(legacy, once, 'o/r#2'), false, 'an entry without a day still counts');
+  assert.equal(isGitHubBacklogItemDue(legacy, retry, 'o/r#2'), true, 'an entry without a day is old enough');
 });
 
 test('backlogPerDay is limited to issues and ci_completed routes and to 20 a day', () => {
