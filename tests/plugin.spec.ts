@@ -139,14 +139,17 @@ async function createGitHubAgentToolHarness(options: {
   return harness;
 }
 
-test('manifest registers only the settings page, the GitHub webhook and the agent tools', () => {
+test('manifest registers the settings page, the GitHub webhook, the wake sweep and the agent tools', () => {
   assert.deepEqual(manifest.ui?.slots?.map((slot) => slot.type), ['settingsPage']);
-  assert.equal(manifest.jobs, undefined);
+  assert.deepEqual(manifest.jobs?.map((job) => [job.jobKey, job.schedule]), [['wakes.reconcile', '*/5 * * * *']]);
   assert.equal(manifest.apiRoutes, undefined);
   assert.deepEqual(manifest.webhooks?.map((webhook) => webhook.endpointKey), ['github']);
   assert.ok(manifest.capabilities.includes('companies.read'), 'webhooks find the company by reading each company config');
-  for (const capability of ['issues.create', 'issues.update', 'projects.read', 'jobs.schedule', 'api.routes.register']) {
-    assert.ok(!manifest.capabilities.includes(capability as never), `${capability} belongs to the removed issue sync`);
+  for (const capability of ['issues.read', 'issues.create', 'issues.update', 'issues.wakeup', 'issues.orchestration.read', 'jobs.schedule']) {
+    assert.ok(manifest.capabilities.includes(capability as never), `${capability} runs webhook wakes through issues`);
+  }
+  for (const capability of ['agents.invoke', 'projects.read', 'api.routes.register']) {
+    assert.ok(!manifest.capabilities.includes(capability as never), `${capability} is not used`);
   }
   const toolNames = (manifest.tools ?? []).map((tool) => tool.name);
   for (const removed of ['create_pull_request', 'link_github_item', 'get_issue_interaction_summary']) {
@@ -3548,10 +3551,21 @@ async function createGitHubWebhookHarness() {
     }
     return companyConfigGet(companyId);
   };
-  const invocations: Array<{ agentId: string; companyId: string; prompt: string; reason?: string }> = [];
-  harness.ctx.agents.invoke = async (agentId, companyId, opts) => {
-    invocations.push({ agentId, companyId, ...opts });
-    return { runId: `run-${invocations.length}` };
+  const invocations: Array<{ agentId: string; companyId: string; issueId: string; prompt: string; reason?: string; idempotencyKey?: string | null }> = [];
+  const wakeIssues = harness.ctx.issues;
+  const requestWakeup = wakeIssues.requestWakeup.bind(wakeIssues);
+  wakeIssues.requestWakeup = async (issueId, companyId, options) => {
+    const result = await requestWakeup(issueId, companyId, options);
+    const issue = await wakeIssues.get(issueId, companyId);
+    invocations.push({
+      agentId: issue!.assigneeAgentId!,
+      companyId,
+      issueId,
+      prompt: issue!.description ?? '',
+      reason: options?.reason,
+      idempotencyKey: options?.idempotencyKey
+    });
+    return result;
   };
   const deliver = (event: string, payload: Record<string, unknown>, options: { deliveryId?: string; secret?: string } = {}) => {
     const rawBody = JSON.stringify({ installation: { id: 186575759 }, ...payload });
@@ -3661,7 +3675,7 @@ test('GitHub CI webhooks wake the reviewer once when every other check on the PR
     assert.equal(invocations[0].agentId, 'agent-reviewer');
     assert.match(invocations[0].prompt, /GitHub event: ci_completed\.completed/);
     assert.match(invocations[0].prompt, /CI: finished \(failure\)/);
-    assert.match(invocations[0].prompt, /Run the AI first pass\.$/);
+    assert.match(invocations[0].prompt, /Run the AI first pass\.\n\n---\nThis Paperclip issue tracks one GitHub wake\./);
 
     await deliver('check_suite', {
       ...ciPayload,
@@ -3680,6 +3694,221 @@ test('GitHub CI webhooks wake the reviewer once when every other check on the PR
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+
+function mockReviewerCi(prs: Record<number, string>) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (/^\/repos\/paperclipai\/example-repo\/commits\/[a-z0-9]+\/check-runs$/.test(url.pathname)) {
+      return jsonResponse({
+        total_count: 1,
+        check_runs: [{ name: 'build', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }]
+      });
+    }
+    const pull = /^\/repos\/paperclipai\/example-repo\/pulls\/(\d+)$/.exec(url.pathname);
+    if (pull) {
+      const number = Number(pull[1]);
+      return jsonResponse({
+        number,
+        state: 'open',
+        title: `PR ${number}`,
+        html_url: `https://github.com/paperclipai/example-repo/pull/${number}`,
+        draft: false,
+        user: { login: 'contributor', type: 'User' },
+        labels: [],
+        head: { sha: prs[number] },
+        base: { ref: 'main' }
+      });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  return () => {
+    globalThis.fetch = originalFetch;
+  };
+}
+
+function ciCompleted(number: number, headSha: string) {
+  return {
+    action: 'completed',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'github-actions[bot]' },
+    check_suite: { head_sha: headSha, head_branch: 'fix', conclusion: 'success', pull_requests: [{ number }], app: { slug: 'github-actions' } }
+  };
+}
+
+test('GitHub wakes for different pull requests get their own hidden Paperclip issue', async () => {
+  const { harness, invocations, deliver } = await createGitHubWebhookHarness();
+  const prs: Record<number, string> = { 7: 'aaaaaaa1', 8: 'bbbbbbb2' };
+  const restore = mockReviewerCi(prs);
+  try {
+    await deliver('check_suite', ciCompleted(7, prs[7]));
+    await deliver('check_suite', ciCompleted(8, prs[8]));
+  } finally {
+    restore();
+  }
+
+  assert.equal(invocations.length, 2);
+  assert.notEqual(invocations[0].issueId, invocations[1].issueId, 'each wake runs under its own task key');
+  const issues = await harness.ctx.issues.list({ companyId: 'company-1', originKind: 'plugin:paperclip-github-plugin:operation:wake' });
+  assert.deepEqual(issues.map((issue) => [issue.originId, issue.status, issue.assigneeAgentId, issue.title]).sort(), [
+    ['review|paperclipai/example-repo#7', 'todo', 'agent-reviewer', 'GitHub review: paperclipai/example-repo#7 @ aaaaaaa'],
+    ['review|paperclipai/example-repo#8', 'todo', 'agent-reviewer', 'GitHub review: paperclipai/example-repo#8 @ bbbbbbb']
+  ]);
+  assert.equal(invocations[0].reason, 'github:ci_completed.completed');
+  assert.equal(invocations[0].idempotencyKey, `${invocations[0].issueId}|1`);
+});
+
+test('A new head commit cancels the outdated wake that has not started', async () => {
+  const { harness, invocations, deliver } = await createGitHubWebhookHarness();
+  const prs: Record<number, string> = { 7: 'aaaaaaa1' };
+  const restore = mockReviewerCi(prs);
+  try {
+    await deliver('check_suite', ciCompleted(7, 'aaaaaaa1'));
+    prs[7] = 'ccccccc3';
+    await deliver('check_suite', ciCompleted(7, 'ccccccc3'));
+  } finally {
+    restore();
+  }
+
+  assert.equal(invocations.length, 2);
+  const [first, second] = await Promise.all(invocations.map((invocation) => harness.ctx.issues.get(invocation.issueId, 'company-1')));
+  assert.equal(first!.status, 'cancelled');
+  assert.equal(second!.status, 'todo');
+});
+
+test('A wake that fails is released and fails the delivery so GitHub can redeliver it', async () => {
+  const { harness, invocations, deliver } = await createGitHubWebhookHarness();
+  const issuePayload = {
+    action: 'opened',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'reporter' },
+    issue: { number: 88, title: 'NPE on startup', user: { login: 'reporter', type: 'User' }, labels: [] }
+  };
+  const create = harness.ctx.issues.create.bind(harness.ctx.issues);
+  let failNext = true;
+  harness.ctx.issues.create = async (input) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error('database is busy');
+    }
+    return create(input);
+  };
+
+  await assert.rejects(deliver('issues', issuePayload, { deliveryId: 'flaky' }), /could not wake an agent: triage paperclipai\/example-repo#88: database is busy/);
+  await deliver('issues', issuePayload, { deliveryId: 'flaky' });
+  assert.equal(invocations.length, 1, 'the redelivery wakes the agent');
+});
+
+async function createWakeIssueHarness() {
+  const wakeIssues = await import('../src/github-wake-issues.ts');
+  const harness = createTestHarness({ manifest, config: {} });
+  harness.seed({
+    companies: [{ id: 'company-1', name: 'Micronaut' } as never],
+    agents: [createAgentFixture({ id: 'agent-reviewer', companyId: 'company-1', name: 'Reviewer' })]
+  });
+  const wakes: string[] = [];
+  const requestWakeup = harness.ctx.issues.requestWakeup.bind(harness.ctx.issues);
+  harness.ctx.issues.requestWakeup = async (issueId, companyId, options) => {
+    wakes.push(`${issueId}:${options?.reason}`);
+    return requestWakeup(issueId, companyId, options);
+  };
+  const runs = new Map<string, Array<{ status: string; finishedAt: string | null }>>();
+  const getOrchestration = harness.ctx.issues.summaries.getOrchestration.bind(harness.ctx.issues.summaries);
+  harness.ctx.issues.summaries.getOrchestration = async (input) => ({
+    ...await getOrchestration(input),
+    runs: (runs.get(input.issueId) ?? []).map((run, index) => ({
+      id: `run-${index}`,
+      issueId: input.issueId,
+      agentId: 'agent-reviewer',
+      status: run.status,
+      invocationSource: 'assignment',
+      triggerDetail: null,
+      startedAt: run.finishedAt,
+      finishedAt: run.finishedAt,
+      error: null,
+      createdAt: run.finishedAt ?? new Date(0).toISOString()
+    }))
+  });
+  const route = { id: 'review', event: 'ci_completed', actions: ['completed'], agentId: 'agent-reviewer', repositories: [], includeDrafts: false, includeBotAuthors: false, requiredLabels: [], excludedLabels: [], excludedAuthors: [], requireMention: true } as never;
+  const subject = (headSha: string) => ({ event: 'ci_completed', action: 'completed', repository: 'paperclipai/example-repo', kind: 'pull_request', number: 7, authorIsBot: false, draft: false, labels: [], headSha }) as never;
+  const start = new Date('2026-11-29T00:00:00Z');
+  const minutes = (count: number) => new Date(start.getTime() + count * 60_000);
+  const wake = (headSha: string, at: Date) => wakeIssues.wakeGitHubAgentThroughIssue(harness.ctx, {
+    companyId: 'company-1', route, subject: subject(headSha), prompt: 'Review it.', reason: 'github:ci_completed.completed'
+  }, at);
+  const sweep = (at: Date) => wakeIssues.reconcileGitHubWakeIssues(harness.ctx, 'company-1', at);
+  const status = async (issueId: string) => (await harness.ctx.issues.get(issueId, 'company-1'))!.status;
+  return { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues };
+}
+
+test('The wake sweep retries failed or lost runs with backoff and blocks a wake after three attempts', async () => {
+  const { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues } = await createWakeIssueHarness();
+  const { issueId } = await wake('aaaaaaa1', start);
+  assert.deepEqual(wakes, [`${issueId}:github:ci_completed.completed`]);
+
+  assert.equal((await sweep(minutes(5))).rewoken, 0, 'too early after the first wake');
+  runs.set(issueId, [{ status: 'running', finishedAt: null }]);
+  assert.equal((await sweep(minutes(15))).rewoken, 0, 'a queued or running run is left alone');
+  runs.set(issueId, [{ status: 'timed_out', finishedAt: minutes(14).toISOString() }]);
+  await harness.ctx.issues.update(issueId, { status: 'in_progress' }, 'company-1');
+  assert.equal((await sweep(minutes(15))).rewoken, 1, 'a timed-out run is retried');
+  assert.equal((await sweep(minutes(30))).rewoken, 0, 'the second wait is twice as long');
+  // Paperclip blocks an issue whose run failed; the sweep reopens and wakes it.
+  runs.set(issueId, [{ status: 'failed', finishedAt: minutes(20).toISOString() }]);
+  await harness.ctx.issues.update(issueId, { status: 'blocked' }, 'company-1');
+  assert.equal((await sweep(minutes(36))).rewoken, 1);
+  assert.equal(await status(issueId), 'todo');
+  assert.equal(wakes.length, 3);
+
+  const exhausted = await sweep(minutes(80));
+  assert.deepEqual([exhausted.rewoken, exhausted.blocked], [0, 1]);
+  assert.equal(await status(issueId), 'blocked');
+  assert.equal((await sweep(minutes(500))).rewoken, 0, 'an exhausted wake stays blocked');
+
+  // A person reopens the blocked wake: it is woken on the next sweep and gets three more attempts.
+  await harness.ctx.issues.update(issueId, { status: 'todo' }, 'company-1');
+  assert.equal((await sweep(minutes(505))).rewoken, 1);
+  assert.equal(wakes.length, 4);
+
+  // That run succeeds but the agent leaves the issue open: the sweep closes it instead of paying for another run.
+  runs.set(issueId, [{ status: 'succeeded', finishedAt: minutes(510).toISOString() }]);
+  const closed = await sweep(minutes(516));
+  assert.deepEqual([closed.closed, closed.rewoken], [1, 0]);
+  assert.equal(await status(issueId), 'done');
+  assert.equal((await sweep(minutes(600))).open, 0, 'done wakes are not looked at');
+  assert.equal(wakeIssues.GITHUB_WAKE_ISSUE_ORIGIN_KIND, 'plugin:paperclip-github-plugin:operation:wake');
+});
+
+test('The wake sweep leaves a wake the agent blocked after a successful run', async () => {
+  const { harness, wakes, runs, wake, sweep, status, minutes, start } = await createWakeIssueHarness();
+  const { issueId } = await wake('aaaaaaa1', start);
+  runs.set(issueId, [{ status: 'succeeded', finishedAt: minutes(3).toISOString() }]);
+  await harness.ctx.issues.update(issueId, { status: 'blocked' }, 'company-1');
+  const summary = await sweep(minutes(60));
+  assert.deepEqual([summary.closed, summary.rewoken, summary.blocked], [0, 0, 0]);
+  assert.equal(await status(issueId), 'blocked');
+  assert.equal(wakes.length, 1);
+});
+
+test('A new head keeps an outdated wake whose run already started, and a failed wakeup cancels its issue', async () => {
+  const { harness, runs, wake, status, start } = await createWakeIssueHarness();
+  const first = await wake('aaaaaaa1', start);
+  runs.set(first.issueId, [{ status: 'running', finishedAt: null }]);
+  await wake('bbbbbbb2', start);
+  assert.equal(await status(first.issueId), 'todo', 'a started run is not cut off');
+
+  harness.ctx.issues.requestWakeup = async () => {
+    throw new Error('agent is paused');
+  };
+  await assert.rejects(wake('ccccccc3', start), /agent is paused/);
+  const cancelled = (await harness.ctx.issues.list({ companyId: 'company-1', status: 'cancelled' }))
+    .filter((issue) => issue.title.endsWith('@ ccccccc'));
+  assert.equal(cancelled.length, 1, 'the issue of a wake that failed does not linger');
 });
 
 

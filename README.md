@@ -8,7 +8,7 @@
 A Paperclip plugin that lets agents work from GitHub, with GitHub as the system of record:
 
 - **One GitHub identity per company.** Agents act as a GitHub App's bot account (or as the owner of a personal token), and the credential never reaches the agent.
-- **Webhook wakes.** The App's signed webhooks wake the agent an event route names, with a short prompt about the event. No Paperclip issue is created, so there are no assignments, blockers or recovery issues to clean up.
+- **Webhook wakes.** The App's signed webhooks wake the agent an event route names, with a short prompt about the event. Each wake runs as a hidden Paperclip operation issue, so wakes for different pull requests run in parallel and a lost run is retried. GitHub issues and pull requests are not synced into Paperclip.
 - **GitHub tools.** Agents read and write issues, pull requests, reviews, check runs, labels and review threads through 26 plugin tools.
 - **Shared memory.** Short notes every agent in a company can save and recall, keyed by repository and topic.
 
@@ -82,7 +82,9 @@ In **GitHub App events**:
 | `requireMention` | Comment and review events wake only when the text mentions `@<app slug>`. Defaults to `true`. |
 | `instructions` | Text appended to the prompt, up to 4,000 characters. |
 
-Each matching delivery wakes the route's agent through `agents.invoke`, as a run with no Paperclip task. The prompt names the event, repository, pull request or issue, head commit, labels and any comment text, and marks GitHub text as untrusted. The agent fetches the rest with the tools.
+Each matching delivery creates a wake issue assigned to the route's agent and wakes the agent for it. The issue description is the prompt: it names the event, repository, pull request or issue, head commit, labels and any comment text, and marks GitHub text as untrusted. The agent fetches the rest with the tools and sets the issue to done when it has finished.
+
+Wake issues have the origin `plugin:paperclip-github-plugin:operation:wake`, which keeps them out of Paperclip's default issue lists. Each one has its own task key, so wakes for different pull requests queue and run in parallel up to the agent's `maxConcurrentRuns` instead of merging into one run. A new CI wake for a pull request cancels the route's older wakes for it that have no run yet. Every 5 minutes the `wakes.reconcile` job looks at open wake issues with no queued or running run, 10 minutes after their last wake, doubling each time. If the last run succeeded, it closes the issue, unless the agent blocked it. If there was no run, or the run failed or timed out, it wakes the agent again, and after 3 wakes it blocks the issue so a person sees it. Finished work is never run twice. A wake that cannot be created, or a CI delivery whose pull request cannot be looked up, fails the delivery, so it appears in the App's delivery log and can be redelivered.
 
 `ci_completed` fires when every check run on a pull request's head commit has finished, not counting the App's own checks, so a review can wait for CI. It comes from `check_suite` and `workflow_run` deliveries, finds pull requests from forks through the commit, and reports the overall result as `success` or `failure`.
 
@@ -163,6 +165,8 @@ Only the worker reads it, and the token is never copied into plugin state or con
 ## Troubleshooting
 
 - **Webhook deliveries fail with 502.** Releases before 0.20 read instance-wide config while handling a delivery, which Paperclip 2026.1117 refuses with `company context is required`. Upgrade the plugin.
+- **Upgrading to 0.21.** Webhook wakes now need the `issues.read`, `issues.create`, `issues.update`, `issues.wakeup`, `issues.orchestration.read` and `jobs.schedule` capabilities and no longer use `agents.invoke`. Approve the new capabilities when Paperclip asks during the upgrade, or wakes fail and deliveries show as failed.
+- **A wake issue is blocked.** The agent was woken 3 times and no run succeeded. Read the issue's runs, fix the cause, then set the issue back to `todo` and it is woken on the next sweep.
 - **No agent wakes.** In the App's delivery log on GitHub, check the delivery got a 2xx. Then check the company has a webhook secret (the settings page shows **Secret saved**), the App is subscribed to the route's events, and the route's filters match. Comment routes need an `@<app slug>` mention unless `requireMention` is `false`.
 - **Tools fail with `deny_default`.** No tool profile grants the tool to that agent. See [Granting the tools to agents](#granting-the-tools-to-agents).
 - **`Secret is not bound to plugin` or `Invalid secret reference for plugin`.** The company's plugin config still holds a pre-2026.831 bare secret id. Open the settings page in that company so it re-saves the reference as a binding, or save the credentials again.
