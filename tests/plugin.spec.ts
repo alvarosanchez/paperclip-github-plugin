@@ -627,7 +627,7 @@ test('assign_to_current_user assigns the GitHub issue to the token owner without
 });
 
 
-test('add_issue_comment appends the required AI footer with the llm model', async () => {
+test('add_issue_comment posts the body without an AI footer, even with llmModel', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let postedBody = '';
@@ -664,15 +664,14 @@ test('add_issue_comment appends the required AI footer with the llm model', asyn
 
     assert.ok(!result.error);
     assert.match(postedBody, /^I am investigating this now\./);
-    assert.match(postedBody, /---\n###### ✨ This comment was AI-generated using gpt-5\.4/);
-    assert.match((result.data as { comment: { body: string } }).comment.body, /gpt-5\.4/);
+    assert.doesNotMatch(postedBody, /AI-generated|---|gpt-5\.4/);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
 
-test('add_issue_comment appends a generic AI footer when llmModel is omitted', async () => {
+test('add_issue_comment posts the body unchanged when llmModel is omitted', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let postedBody = '';
@@ -708,8 +707,7 @@ test('add_issue_comment appends a generic AI footer when llmModel is omitted', a
 
     assert.ok(!result.error);
     assert.match(postedBody, /^I am still investigating this\./);
-    assert.match(postedBody, /---\n###### ✨ This comment was AI-generated$/);
-    assert.doesNotMatch(postedBody, /using /);
+    assert.doesNotMatch(postedBody, /AI-generated/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1138,7 +1136,7 @@ test('update_issue reports a no-op when requested fields already match', async (
 });
 
 
-test('update_issue refreshes the AI footer when updating the issue body', async () => {
+test('update_issue drops an earlier AI footer when updating the issue body', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let updatedBody = '';
@@ -1198,16 +1196,14 @@ test('update_issue refreshes the AI footer when updating the issue body', async 
     });
 
     assert.ok(!result.error);
-    assert.equal(updatedBody.match(/AI-generated/g)?.length ?? 0, 1);
-    assert.doesNotMatch(updatedBody, /old-model/);
-    assert.match(updatedBody, /---\n###### ✨ This issue description was AI-generated using gpt-5\.4/);
+    assert.doesNotMatch(updatedBody, /AI-generated|old-model|gpt-5\.4/);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
 
-test('update_pull_request refreshes the AI footer when updating the pull request body', async () => {
+test('update_pull_request drops earlier AI footers when updating the pull request body', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let updatedBody = '';
@@ -1273,10 +1269,7 @@ test('update_pull_request refreshes the AI footer when updating the pull request
     });
 
     assert.ok(!result.error);
-    assert.equal(updatedBody.match(/AI-generated/g)?.length ?? 0, 1);
-    assert.doesNotMatch(updatedBody, /old-model/);
-    assert.match(updatedBody, /---\n###### ✨ This pull request description was AI-generated using gpt-5\.4/);
-    assert.match((result.data as { pullRequest: { body: string } }).pullRequest.body, /gpt-5\.4/);
+    assert.equal(updatedBody, 'Updated PR summary.');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1919,7 +1912,7 @@ test('review-thread tools list, reply to, resolve, and unresolve GitHub review t
       projectId: 'project-1'
     });
     assert.ok(!replyResult.error);
-    assert.match(repliedBody, /---\n###### ✨ This comment was AI-generated using gpt-5\.4/);
+    assert.equal(repliedBody, 'Updated the condition and added a guard.');
 
     const resolveResult = await harness.executeTool('resolve_review_thread', {
       repository: 'https://github.com/paperclipai/example-repo',
@@ -1994,7 +1987,7 @@ test('request_pull_request_reviewers sends user and team reviewers to GitHub', a
 });
 
 
-test('submit_pull_request_review posts a comment review with inline comments and the AI footer', async () => {
+test('submit_pull_request_review posts a comment review with inline comments and no AI footer', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let reviewRequestBody: Record<string, unknown> | null = null;
@@ -2036,7 +2029,7 @@ test('submit_pull_request_review posts a comment review with inline comments and
     assert.ok(reviewRequestBody);
     const body = reviewRequestBody as Record<string, unknown>;
     assert.equal(body.event, 'REQUEST_CHANGES');
-    assert.match(String(body.body), /^One correctness issue\.\n\n---\n###### .*This review was AI-generated using gpt-6$/);
+    assert.equal(body.body, 'One correctness issue.');
     assert.deepEqual(body.comments, [
       { path: 'src/Foo.java', line: 12, side: 'RIGHT', body: 'This can be null.' },
       { path: 'src/Bar.java', line: 5, side: 'LEFT', start_line: 3, start_side: 'LEFT', body: 'Removed check.' }
@@ -4167,7 +4160,7 @@ test('get_pull_request returns the pull request labels', async () => {
   }
 });
 
-test('create_pull_request opens a pull request from an agent branch with the AI footer and labels', async () => {
+test('create_pull_request opens a pull request from an agent branch with labels and no AI footer', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let created: Record<string, unknown> | undefined;
@@ -4208,7 +4201,8 @@ test('create_pull_request opens a pull request from an agent branch with the AI 
     assert.ok(!result.error, String(result.error));
     assert.equal(created?.head, 'agent/issue-12');
     assert.equal(created?.draft, true);
-    assert.match(String(created?.body), /^Fixes #12\n\n---\n###### ✨ This pull request description was AI-generated using gpt-6\.2-sol/);
+    assert.match(String(created?.body), /^Fixes #12/);
+    assert.doesNotMatch(String(created?.body), /AI-generated/);
     assert.deepEqual((labelled as { labels: string[] }).labels, ['type: bug']);
     assert.deepEqual((result.data as { pullRequest: { number: number; labels: string[] } }).pullRequest.labels, ['type: bug']);
   } finally {

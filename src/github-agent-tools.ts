@@ -37,7 +37,7 @@ const projectNumberProperty = {
 
 const llmModelProperty = {
   type: 'string',
-  description: 'Exact LLM name used to draft the GitHub content. When provided, the plugin includes it in the mandatory AI-authorship footer.'
+  description: 'Exact LLM name used to draft the GitHub content. Accepted for compatibility; the plugin no longer adds an AI-authorship footer.'
 } as const;
 
 const issueTargetSchema = {
@@ -193,7 +193,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'update_issue',
     displayName: 'Update Issue',
-    description: 'Update GitHub issue fields such as title, body, state, closure reason, labels, assignees, or milestone. When a non-empty body is provided, the plugin appends an AI-authorship footer and includes llmModel when supplied.',
+    description: 'Update GitHub issue fields such as title, body, state, closure reason, labels, assignees, or milestone.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -206,7 +206,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         },
         body: {
           type: 'string',
-          description: 'Optional human-facing issue description body. If provided, it must remain non-empty after trimming and removing any existing AI footer.'
+          description: 'Optional human-facing issue description body. If provided, it must remain non-empty after trimming.'
         },
         llmModel: llmModelProperty,
         state: {
@@ -284,7 +284,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'add_issue_comment',
     displayName: 'Add Issue Comment',
-    description: 'Post a comment on a GitHub issue or pull request. Provide only the human-facing message body; it must remain non-empty after trimming and removing any existing AI footer. The plugin appends the required AI-authorship footer and includes llmModel when supplied.',
+    description: 'Post a comment on a GitHub issue or pull request. Provide only the human-facing message body; it must remain non-empty after trimming.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -296,7 +296,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         body: {
           type: 'string',
           minLength: 1,
-          description: 'Human-facing comment body without the AI footer. It must remain non-empty after trimming and removing any existing AI footer.'
+          description: 'Human-facing comment body. It must remain non-empty after trimming.'
         },
         llmModel: llmModelProperty
       }
@@ -319,7 +319,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'update_pull_request',
     displayName: 'Update Pull Request',
-    description: 'Edit pull request title, body, base branch, labels, open or close it, or convert between draft and ready for review. When a non-empty body is provided, the plugin appends an AI-authorship footer and includes llmModel when supplied.',
+    description: 'Edit pull request title, body, base branch, labels, open or close it, or convert between draft and ready for review.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -332,7 +332,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         },
         body: {
           type: 'string',
-          description: 'Optional human-facing pull request description. If provided, it must remain non-empty after trimming and removing any existing AI footer.'
+          description: 'Optional human-facing pull request description. If provided, it must remain non-empty after trimming.'
         },
         llmModel: llmModelProperty,
         base: {
@@ -401,7 +401,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'reply_to_review_thread',
     displayName: 'Reply To Review Thread',
-    description: 'Reply to an existing pull request review thread. Provide only the human-facing body; the plugin appends the required AI-authorship footer and includes llmModel when supplied.',
+    description: 'Reply to an existing pull request review thread. Provide only the human-facing body.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -414,7 +414,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         body: {
           type: 'string',
           minLength: 1,
-          description: 'Human-facing reply body without the AI footer. It must remain non-empty after trimming and removing any existing AI footer.'
+          description: 'Human-facing reply body. It must remain non-empty after trimming.'
         },
         llmModel: llmModelProperty,
       }
@@ -491,7 +491,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'submit_pull_request_review',
     displayName: 'Submit Pull Request Review',
-    description: 'Submit a pull request review as COMMENT or REQUEST_CHANGES, optionally with inline comments on changed lines. Approving is not supported: approval stays with human reviewers. Provide only the human-facing body; the plugin appends the required AI-authorship footer and includes llmModel when supplied.',
+    description: 'Submit a pull request review as COMMENT or REQUEST_CHANGES, optionally with inline comments on changed lines. Approving is not supported: approval stays with human reviewers. Provide only the human-facing body.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -508,7 +508,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         body: {
           type: 'string',
           minLength: 1,
-          description: 'Review summary without the AI footer.'
+          description: 'Review summary.'
         },
         commitId: {
           type: 'string',
@@ -867,7 +867,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'create_pull_request',
     displayName: 'Create Pull Request',
-    description: `Open a pull request from an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the same repository. The plugin appends an AI-authorship footer to the body and includes llmModel when supplied.`,
+    description: `Open a pull request from an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the same repository.`,
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
