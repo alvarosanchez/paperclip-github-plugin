@@ -932,6 +932,22 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
+    name: 'requeue_for_agent',
+    displayName: 'Requeue For Agent',
+    description: 'Wake the agent of another route on an item that stalled with it, such as a status: validated issue no pull request picked up or an agent pull request whose CI stayed red. The item must still match that route, and each item is requeued at most once per route: when the answer says it was requeued before, hand it to a person instead.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'number', 'routeId', 'reason'],
+      properties: {
+        repository: repositoryProperty,
+        number: { type: 'integer', minimum: 1, description: 'The issue or pull request number.' },
+        routeId: { type: 'string', minLength: 1, maxLength: 64, description: 'The id of an issues or ci_completed route, such as fix-validated-issue or fix-ci.' },
+        reason: { type: 'string', minLength: 1, maxLength: 300, description: 'One line on what stalled, shown to the woken agent, such as "status: validated for 9 days and no pull request links it".' }
+      }
+    }
+  },
+  {
     name: 'get_sandbox_run',
     displayName: 'Get Build Sandbox Run',
     description: 'Read a build sandbox run started with run_in_sandbox, waiting up to waitSeconds for it to finish.',
