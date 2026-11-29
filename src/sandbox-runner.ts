@@ -7,7 +7,12 @@
 
 export const SANDBOX_MAX_TASKS = 8;
 export const SANDBOX_MAX_TESTS = 8;
-export const SANDBOX_MAX_WAIT_SECONDS = 240;
+/**
+ * Paperclip ends a plugin tool call after 30 seconds, so a call waits at most 20 seconds for the
+ * run and the runner's answer, leaving room for queuing the run first. Agents poll with
+ * get_sandbox_run until the run finishes.
+ */
+export const SANDBOX_MAX_WAIT_SECONDS = 20;
 
 const TASK_PATTERN = /^[A-Za-z0-9:_-]{1,200}$/;
 const TEST_PATTERN = /^[A-Za-z0-9_.*$#-]{1,300}$/;
@@ -130,7 +135,7 @@ export function getSandboxRun(fetcher: FetchLike, runner: SandboxRunnerConfig, r
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new Error('runId is not a sandbox run id.');
   }
-  return call(fetcher, runner, `/runs/${encodeURIComponent(runId)}?wait=${waitSeconds}`, { method: 'GET' }, (waitSeconds + 30) * 1000);
+  return call(fetcher, runner, `/runs/${encodeURIComponent(runId)}?wait=${waitSeconds}`, { method: 'GET' }, (waitSeconds + 5) * 1000);
 }
 
 /** Queues a run, then waits up to waitSeconds for it to finish. */
@@ -143,6 +148,6 @@ export async function startSandboxRun(
   if (!isFullCommitSha(request.ref)) {
     throw new Error('ref must be a full commit SHA.');
   }
-  const started = await call(fetcher, runner, '/runs', { method: 'POST', body: JSON.stringify(request) }, 30_000);
+  const started = await call(fetcher, runner, '/runs', { method: 'POST', body: JSON.stringify(request) }, 5_000);
   return waitSeconds > 0 ? getSandboxRun(fetcher, runner, started.runId, waitSeconds) : started;
 }
