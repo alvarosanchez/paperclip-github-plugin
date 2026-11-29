@@ -155,7 +155,7 @@ test('manifest registers the settings page, the GitHub webhook, the wake sweep a
   for (const removed of ['link_github_item', 'get_issue_interaction_summary']) {
     assert.ok(!toolNames.includes(removed), `${removed} worked on Paperclip issues`);
   }
-  for (const name of ['submit_pull_request_review', 'push_branch_files', 'create_pull_request']) {
+  for (const name of ['submit_pull_request_review', 'push_branch_files', 'create_pull_request', 'delete_agent_branch']) {
     assert.ok(toolNames.includes(name), name);
   }
   assert.doesNotMatch(JSON.stringify(GITHUB_AGENT_TOOLS), /paperclipIssueId/);
@@ -4205,6 +4205,51 @@ test('create_pull_request opens a pull request from an agent branch with labels 
     assert.doesNotMatch(String(created?.body), /AI-generated/);
     assert.deepEqual((labelled as { labels: string[] }).labels, ['type: bug']);
     assert.deepEqual((result.data as { pullRequest: { number: number; labels: string[] } }).pullRequest.labels, ['type: bug']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('delete_agent_branch deletes an agent branch, treats a missing one as done and keeps one an open pull request uses', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  const deletions: string[] = [];
+  let openHead = '';
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls' && (init?.method ?? 'GET') === 'GET') {
+      const head = url.searchParams.get('head');
+      return jsonResponse(head === `paperclipai:${openHead}` ? [{ number: 5 }] : []);
+    }
+    if (url.pathname.startsWith('/repos/paperclipai/example-repo/git/refs/') && init?.method === 'DELETE') {
+      const branch = decodeURIComponent(url.pathname.slice('/repos/paperclipai/example-repo/git/refs/'.length)).replace(/^heads\//, '');
+      if (branch === 'agent/gone') {
+        return jsonResponse({ message: 'Reference does not exist' }, 422);
+      }
+      deletions.push(branch);
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected GitHub request: ${init?.method ?? 'GET'} ${url.toString()}`);
+  };
+
+  try {
+    const deleted = await harness.executeTool('delete_agent_branch', { repository: 'paperclipai/example-repo', branch: 'agent/repro-12' }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.ok(!deleted.error, String(deleted.error));
+    assert.deepEqual(deletions, ['agent/repro-12']);
+    assert.equal((deleted.data as { deleted: boolean }).deleted, true);
+
+    const gone = await harness.executeTool('delete_agent_branch', { repository: 'paperclipai/example-repo', branch: 'agent/gone' }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.ok(!gone.error, String(gone.error));
+    assert.equal((gone.data as { deleted: boolean }).deleted, false);
+
+    openHead = 'agent/fix-12';
+    const kept = await harness.executeTool('delete_agent_branch', { repository: 'paperclipai/example-repo', branch: 'agent/fix-12' }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(kept.error), /head of open pull request #5/);
+    assert.deepEqual(deletions, ['agent/repro-12']);
+
+    const other = await harness.executeTool('delete_agent_branch', { repository: 'paperclipai/example-repo', branch: 'main' }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(other.error), /branch must be a branch under agent\//);
+    assert.deepEqual(deletions, ['agent/repro-12']);
   } finally {
     globalThis.fetch = originalFetch;
   }
