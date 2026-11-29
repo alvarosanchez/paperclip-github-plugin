@@ -39,6 +39,7 @@ Saving one company's settings MUST NOT change another company's.
 - A handoff label added by anyone but the App MUST wake a route only when the sender has write access to the repository, or is `github-actions[bot]`; a failed permission lookup MUST count as no access.
 - Trust MUST come from GitHub's `author_association` in code: `owner`, `member` and `collaborator` are maintainers, anything else or nothing is external. `authorTrust` filters on the issue or pull request author.
 - A route with `ownPullRequestsOnly` MUST match only pull requests whose author is the App.
+- The `wakes.backlog` job MUST wake a route with `backlogPerDay` at most that many times per UTC day, each open item at most once per route, only for items that pass the route's filters, and for `ci_completed` routes only when CI has finished on the head, sharing the webhook's per-commit dedupe key.
 - `maxWakesPerExternalAuthorPerDay` MUST count wakes per route and external author by UTC day in company state, and MUST NOT apply to handoff routes.
 - The wake prompt MUST mark GitHub text as untrusted and MUST state the author's trust level, and the commenter's on comment events.
 

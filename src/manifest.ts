@@ -3,6 +3,7 @@ import type { PaperclipPluginManifestV1 } from '@paperclipai/plugin-sdk';
 
 import { GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, GITHUB_WAKE_RECONCILE_SCHEDULE } from './github-wake-issues.ts';
+import { GITHUB_BACKLOG_JOB_KEY, GITHUB_BACKLOG_SCHEDULE } from './github-backlog.ts';
 import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
 import { GITHUB_SYNC_PLUGIN_ID } from './plugin-id.ts';
 
@@ -110,6 +111,12 @@ export const manifest: PaperclipPluginManifestV1 = {
       displayName: 'Retry GitHub wakes',
       description: 'Closes GitHub wake issues whose run succeeded, wakes again those whose run failed or was lost, and blocks a wake after three attempts.',
       schedule: GITHUB_WAKE_RECONCILE_SCHEDULE
+    },
+    {
+      jobKey: GITHUB_BACKLOG_JOB_KEY,
+      displayName: 'Feed the backlog to agents',
+      description: 'Each hour, wakes routes with backlogPerDay for open issues or pull requests that predate them, newest first, up to that many a day.',
+      schedule: GITHUB_BACKLOG_SCHEDULE
     }
   ],
   webhooks: [

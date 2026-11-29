@@ -318,3 +318,10 @@ test('ownPullRequestsOnly routes wake only for pull requests the App opened', ()
 
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', ownPullRequestsOnly: true }]), /not issues/);
 });
+
+test('backlogPerDay is limited to issues and ci_completed routes and to 20 a day', () => {
+  assert.equal(normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', repositories: ['o/r'], backlogPerDay: 3 }])[0].backlogPerDay, 3);
+  assert.equal(normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a' }])[0].backlogPerDay, undefined);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a', backlogPerDay: 3 }]), /issues and ci_completed routes only/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogPerDay: 21 }]), /from 1 to 20/);
+});

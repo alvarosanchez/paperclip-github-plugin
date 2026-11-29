@@ -141,7 +141,7 @@ async function createGitHubAgentToolHarness(options: {
 
 test('manifest registers the settings page, the GitHub webhook, the wake sweep and the agent tools', () => {
   assert.deepEqual(manifest.ui?.slots?.map((slot) => slot.type), ['settingsPage']);
-  assert.deepEqual(manifest.jobs?.map((job) => [job.jobKey, job.schedule]), [['wakes.reconcile', '*/5 * * * *']]);
+  assert.deepEqual(manifest.jobs?.map((job) => [job.jobKey, job.schedule]), [['wakes.reconcile', '*/5 * * * *'], ['wakes.backlog', '17 * * * *']]);
   assert.equal(manifest.apiRoutes, undefined);
   assert.deepEqual(manifest.webhooks?.map((webhook) => webhook.endpointKey), ['github']);
   assert.ok(manifest.capabilities.includes('companies.read'), 'webhooks find the company by reading each company config');
@@ -4305,4 +4305,95 @@ test('run_in_sandbox explains a missing runner configuration', async () => {
   const harness = await createGitHubAgentToolHarness();
   const result = await harness.executeTool('get_sandbox_run', { runId: 'run-1' }, { companyId: 'company-1', projectId: 'project-1' });
   assert.match(String(result.error), /No build sandbox runner is configured/);
+});
+
+test('the backlog job wakes a handoff route for open labelled issues, newest first, each once and within the daily quota', async () => {
+  const { harness, invocations } = await createGitHubWebhookHarness([
+    {
+      id: 'triage-backlog',
+      event: 'issues',
+      agentId: 'agent-triage',
+      repositories: ['paperclipai/example-repo'],
+      authorTrust: 'maintainer',
+      handoffLabels: ['type: bug'],
+      excludedLabels: ['status: validated'],
+      backlogPerDay: 2
+    }
+  ]);
+  const originalFetch = globalThis.fetch;
+  const queries: string[] = [];
+  const issue = (number: number, association = 'MEMBER') => ({
+    number,
+    title: `Bug ${number}`,
+    html_url: `https://github.com/paperclipai/example-repo/issues/${number}`,
+    repository_url: 'https://api.github.com/repos/paperclipai/example-repo',
+    user: { login: 'maintainer', type: 'User' },
+    author_association: association,
+    labels: [{ name: 'type: bug' }]
+  });
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/search/issues') {
+      queries.push(url.searchParams.get('q') ?? '');
+      return jsonResponse({ total_count: 4, items: [issue(9), issue(8, 'NONE'), issue(7), issue(6)] });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    await harness.runJob('wakes.backlog');
+    assert.deepEqual(queries, ['repo:paperclipai/example-repo is:issue is:open label:"type: bug" -label:"status: validated"']);
+    assert.deepEqual(invocations.map((wake) => wake.prompt.match(/Issue: #(\d+)/)?.[1]), ['9', '7'], 'external #8 fails authorTrust; quota is 2');
+    assert.equal(invocations[0].reason, 'github:issues.backlog');
+    assert.match(invocations[0].prompt, /^GitHub event: issues\.backlog/);
+
+    await harness.runJob('wakes.backlog');
+    assert.equal(invocations.length, 2, 'the day quota is used up');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('the backlog job wakes a ci_completed route only for pull requests whose CI finished', async () => {
+  const { harness, invocations } = await createGitHubWebhookHarness();
+  const config = await harness.ctx.config.get('company-1') as Record<string, unknown>;
+  const routes = (config.githubEventRoutesByCompanyId as Record<string, Array<Record<string, unknown>>>)['company-1'];
+  routes[0] = { ...routes[0], repositories: ['paperclipai/*'], backlogPerDay: 5 };
+  harness.setConfig(config);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/search/issues') {
+      assert.equal(url.searchParams.get('q'), 'org:paperclipai is:pr is:open draft:false -label:"risk-tier: t0"');
+      return jsonResponse({ total_count: 2, items: [12, 11].map((number) => ({ number, repository_url: 'https://api.github.com/repos/paperclipai/example-repo' })) });
+    }
+    const pull = url.pathname.match(/^\/repos\/paperclipai\/example-repo\/pulls\/(\d+)$/);
+    if (pull) {
+      return jsonResponse({
+        number: Number(pull[1]), state: 'open', draft: false, title: `PR ${pull[1]}`, html_url: `https://github.com/paperclipai/example-repo/pull/${pull[1]}`,
+        user: { login: 'contributor', type: 'User' }, author_association: 'CONTRIBUTOR', labels: [], head: { sha: `sha${pull[1]}` }, base: { ref: 'main' }
+      });
+    }
+    const checks = url.pathname.match(/^\/repos\/paperclipai\/example-repo\/commits\/sha(\d+)\/check-runs$/);
+    if (checks) {
+      const running = checks[1] === '11';
+      return jsonResponse({ total_count: 1, check_runs: [{ name: 'build', status: running ? 'in_progress' : 'completed', conclusion: running ? null : 'success', app: { slug: 'github-actions' } }] });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    await harness.runJob('wakes.backlog');
+    assert.equal(invocations.length, 1);
+    assert.equal(invocations[0].agentId, 'agent-reviewer');
+    assert.match(invocations[0].prompt, /^GitHub event: ci_completed\.completed[\s\S]*Pull request: #12 /);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
