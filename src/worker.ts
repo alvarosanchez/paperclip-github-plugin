@@ -1214,16 +1214,35 @@ function readCompanyScopedConfigValue(config: Record<string, unknown>, key: stri
  * object plus the company scope; `configPath` pins the resolution to the plugin config path
  * the host bound the secret at when the settings UI mirrored it.
  */
+/**
+ * Resolved secrets are kept for a few minutes. Paperclip allows a plugin 30 secret resolutions a
+ * minute per company, and a CI burst delivers more webhooks than that, each needing the webhook
+ * secret. Config changes clear the cache, so a rotated secret is picked up at once.
+ */
+const PLUGIN_SECRET_CACHE_TTL_MS = 5 * 60 * 1000;
+const resolvedPluginSecrets = new Map<string, { value: string; expiresAt: number }>();
+
+function clearResolvedPluginSecrets(): void {
+  resolvedPluginSecrets.clear();
+}
+
 async function resolvePluginSecret(
   ctx: PluginSetupContext,
   secretId: string,
   options: { companyId?: string; configPath?: string } = {}
 ): Promise<string> {
   const companyId = normalizeCompanyId(options.companyId);
-  return ctx.secrets.resolve(toSecretRefBinding(secretId), {
+  const cacheKey = JSON.stringify([companyId ?? null, options.configPath ?? null, secretId]);
+  const cached = resolvedPluginSecrets.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  const value = await ctx.secrets.resolve(toSecretRefBinding(secretId), {
     ...(companyId ? { companyId } : {}),
     ...(options.configPath ? { configPath: options.configPath } : {})
   });
+  resolvedPluginSecrets.set(cacheKey, { value, expiresAt: Date.now() + PLUGIN_SECRET_CACHE_TTL_MS });
+  return value;
 }
 
 function normalizeGitHubLowercaseString(value: unknown): string | undefined {
@@ -1561,6 +1580,15 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
     throw new Error('GitHub webhook delivery has no App installation. Deliveries must come from a GitHub App.');
   }
 
+  // Most deliveries (CI started or in progress, events no route handles) cannot wake anyone. They
+  // are dropped before the signature check, which saves a secret resolution, since nothing in them
+  // is used.
+  const ci = describeGitHubCiCompletion(headers.event, payload);
+  const directSubject = ci ? undefined : describeGitHubEvent(headers.event, payload);
+  if (!ci && !directSubject && headers.event !== 'ping') {
+    return;
+  }
+
   const { companies, candidates } = await resolveVerifiedGitHubWebhookCompanies(
     ctx,
     installationId,
@@ -1575,12 +1603,6 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
 
   if (headers.event === 'ping') {
     ctx.logger.info('GitHub App webhook verified.', { installationId, companies: companies.map((company) => company.companyId) });
-    return;
-  }
-
-  const ci = describeGitHubCiCompletion(headers.event, payload);
-  const directSubject = ci ? undefined : describeGitHubEvent(headers.event, payload);
-  if (!ci && !directSubject) {
     return;
   }
 
@@ -5533,6 +5555,7 @@ const plugin = definePlugin({
     rememberTrustedConfig(companyId, newConfig);
     // Token audits are keyed by the resolved token, so a new secret ref must invalidate them.
     clearGitHubRepositoryTokenCapabilityAudits();
+    clearResolvedPluginSecrets();
     pluginRuntimeContext?.logger.debug('The GitHub plugin received company-scoped plugin config.', {
       companyId,
       configKeys: Object.keys(isPlainRecord(newConfig) ? newConfig : {})

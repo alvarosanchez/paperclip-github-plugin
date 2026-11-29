@@ -28,7 +28,8 @@ Saving one company's settings MUST NOT change another company's.
 
 - The plugin MUST declare one webhook endpoint, `github`.
 - A delivery carries no company context. The worker MUST find the companies whose App installation matches by reading each company's own config, and MUST NOT read instance-wide config.
-- The worker MUST verify the HMAC-SHA256 signature against each candidate company's webhook secret before using the payload, and MUST reject a delivery no company verifies.
+- The worker MUST verify the HMAC-SHA256 signature against each candidate company's webhook secret before using the payload, and MUST reject a delivery no company verifies. A delivery that no route can use (CI not yet completed, unhandled events) MAY be dropped unverified, since nothing in it is used.
+- Resolved secrets MUST be cached in memory for at most 5 minutes and cleared on every config change, because Paperclip allows 30 secret resolutions a minute per company and a CI burst delivers more webhooks than that.
 - Each route that matches wakes its agent once per delivery by creating a wake issue assigned to the agent and requesting a wakeup for it. Wake issues MUST use the origin kind `plugin:paperclip-github-plugin:operation:wake`, so they stay out of default issue lists, and their title MUST contain no GitHub text. Wakes MUST NOT go through `agents.invoke`, whose wakes share one task scope and overwrite each other's prompts.
 - Redeliveries and repeated CI completions for one head commit MUST NOT wake a route twice. A wake that fails MUST cancel its issue, release its dedupe key and fail the delivery.
 - A new CI wake for a pull request MUST cancel that route's wake issues for the same pull request that are `todo` with no run.
