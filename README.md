@@ -67,7 +67,8 @@ In **GitHub App events**:
     "excludedLabels": ["risk-tier: t0"],
     "instructions": "Run the AI first pass on this pull request."
   },
-  { "id": "triage", "event": "issues", "agentId": "<triage agent id>" },
+  { "id": "triage", "event": "issues", "agentId": "<triage agent id>", "authorTrust": "maintainer" },
+  { "id": "fix", "event": "issues", "agentId": "<engineer agent id>", "handoffLabels": ["status: validated"] },
   { "id": "ask", "event": "issue_comment", "agentId": "<reviewer agent id>" }
 ]
 ```
@@ -80,9 +81,12 @@ In **GitHub App events**:
 | `includeDrafts`, `includeBotAuthors` | Draft pull requests and bot-authored items are skipped unless set to `true`. |
 | `requiredLabels`, `excludedLabels`, `excludedAuthors` | Case-insensitive filters. |
 | `requireMention` | Comment and review events wake only when the text mentions `@<app slug>`. Defaults to `true`. |
+| `authorTrust` | `maintainer` or `external` wakes only for issues and pull requests whose author is one. A maintainer is the repository owner, an organization member or a collaborator, from GitHub's `author_association`; everyone else is external. Defaults to `any`. Organization members who keep their membership private can show as external. |
+| `handoffLabels` | `issues` and `pull_request` routes: wake when one of these labels is added, which makes `labeled` the default action. The App's own labels wake these routes, so one agent can hand work to the next; anyone else must have write access, and a repository workflow (`github-actions[bot]`) counts as having it. |
+| `maxWakesPerExternalAuthorPerDay` | At most this many wakes a UTC day for each external author on this route: the commenter on comment events, else the issue or pull request author. Handoff routes are not limited. |
 | `instructions` | Text appended to the prompt, up to 4,000 characters. |
 
-Each matching delivery creates a wake issue assigned to the route's agent and wakes the agent for it. The issue description is the prompt: it names the event, repository, pull request or issue, head commit, labels and any comment text, and marks GitHub text as untrusted. The agent fetches the rest with the tools and sets the issue to done when it has finished.
+Each matching delivery creates a wake issue assigned to the route's agent and wakes the agent for it. The issue description is the prompt: it names the event, repository, pull request or issue, head commit, labels, the label just added, the author's and commenter's trust level and any comment text, and marks GitHub text as untrusted. The agent fetches the rest with the tools and sets the issue to done when it has finished.
 
 Wake issues have the origin `plugin:paperclip-github-plugin:operation:wake`, which keeps them out of Paperclip's default issue lists. Each one has its own task key, so wakes for different pull requests queue and run in parallel up to the agent's `maxConcurrentRuns` instead of merging into one run. A new CI wake for a pull request cancels the route's older wakes for it that have no run yet. Every 5 minutes the `wakes.reconcile` job looks at open wake issues with no queued or running run, 10 minutes after their last wake, doubling each time. If the last run succeeded, it closes the issue, unless the agent blocked it. It also closes an issue with any successful run when a later Paperclip follow-up run or retry for it failed or blocked it. If there was no run, or the run failed or timed out, it wakes the agent again, and after 3 wakes it blocks the issue so a person sees it. Finished work is never run twice. A wake that cannot be created, or a CI delivery whose pull request cannot be looked up, fails the delivery, so it appears in the App's delivery log and can be redelivered.
 
