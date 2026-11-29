@@ -3741,6 +3741,47 @@ function ciCompleted(number: number, headSha: string) {
   };
 }
 
+test('A webhook burst resolves each secret once and skips deliveries no route can use', async () => {
+  const { harness, invocations, deliver } = await createGitHubWebhookHarness();
+  const resolve = harness.ctx.secrets.resolve.bind(harness.ctx.secrets);
+  const resolved: string[] = [];
+  harness.ctx.secrets.resolve = async (binding, options) => {
+    resolved.push((binding as { secretId: string }).secretId);
+    return resolve(binding, options);
+  };
+  await harness.ctx.config.get('company-1');
+  await plugin.definition.onConfigChanged!({}, { companyId: 'company-1' } as never);
+
+  for (let index = 0; index < 40; index += 1) {
+    await deliver('workflow_run', {
+      action: index % 2 === 0 ? 'requested' : 'in_progress',
+      repository: { full_name: 'paperclipai/example-repo' },
+      workflow_run: { head_sha: 'feedface', pull_requests: [{ number: 7 }] }
+    });
+  }
+  assert.deepEqual(resolved, [], 'CI that has not finished is dropped before the signature check');
+
+  for (let index = 0; index < 40; index += 1) {
+    await deliver('issues', {
+      action: 'opened',
+      repository: { full_name: 'paperclipai/example-repo' },
+      sender: { login: 'reporter' },
+      issue: { number: 100 + index, title: 'Bug', user: { login: 'reporter', type: 'User' }, labels: [] }
+    });
+  }
+  assert.equal(invocations.length, 40);
+  assert.deepEqual(resolved, ['webhook-secret-ref'], 'the webhook secret is resolved once for the whole burst');
+
+  await plugin.definition.onConfigChanged!({}, { companyId: 'company-1' } as never);
+  await deliver('issues', {
+    action: 'opened',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'reporter' },
+    issue: { number: 200, title: 'Bug', user: { login: 'reporter', type: 'User' }, labels: [] }
+  });
+  assert.deepEqual(resolved, ['webhook-secret-ref', 'webhook-secret-ref'], 'a config change drops cached secrets');
+});
+
 test('GitHub wakes for different pull requests get their own hidden Paperclip issue', async () => {
   const { harness, invocations, deliver } = await createGitHubWebhookHarness();
   const prs: Record<number, string> = { 7: 'aaaaaaa1', 8: 'bbbbbbb2' };
