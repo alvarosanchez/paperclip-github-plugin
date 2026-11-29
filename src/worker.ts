@@ -43,12 +43,14 @@ import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
   GITHUB_BACKLOG_ACTION,
+  GITHUB_BACKLOG_MAX_RETRIES,
   GITHUB_BACKLOG_JOB_KEY,
   buildGitHubBacklogQueries,
   explainGitHubBacklogMismatch,
   isGitHubBacklogRouteWithoutScope,
   readGitHubBacklogState,
-  rememberGitHubBacklogWake
+  rememberGitHubBacklogWake,
+  retryGitHubBacklogItem
 } from './github-backlog.ts';
 import {
   describeGitHubApp,
@@ -5237,6 +5239,53 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const runner = await resolveSandboxRunner(runCtx.companyId);
       const run = await getSandboxRun((url, init) => fetch(url, init), runner, runId, normalizeSandboxWait(input.waitSeconds));
       return sandboxRunToolResult('', run);
+    })
+  );
+
+  ctx.tools.register(
+    'retry_later',
+    getGitHubAgentToolDeclaration('retry_later'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const issueNumber = normalizeToolPositiveInteger(input.issueNumber);
+      const reason = normalizeOptionalToolString(input.reason)?.slice(0, 500);
+      if (!issueNumber || !reason) {
+        throw new Error('issueNumber and reason are required.');
+      }
+      const companyId = normalizeCompanyId(runCtx.companyId);
+      const config = await getResolvedConfig(ctx, companyId);
+      const routes = (companyId ? config.githubEventRoutesByCompanyId?.[companyId] ?? [] : [])
+        .filter((route) => route.agentId === runCtx.agentId && route.event === 'issues' && route.backlogPerDay);
+      if (!companyId || routes.length === 0) {
+        throw new Error('None of your routes has a backlog, so this issue cannot be retried later; hand it to a maintainer.');
+      }
+      const itemKey = `${repository.owner}/${repository.repo}#${issueNumber}`.toLowerCase();
+      const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_BACKLOG_STATE_KEY };
+      const saved = await ctx.state.get(scope);
+      const state = readGitHubBacklogState(saved, isPlainRecord(saved) && typeof saved.day === 'string' ? saved.day : new Date().toISOString().slice(0, 10));
+      let attempt: number | undefined;
+      for (const route of routes) {
+        const routeAttempt = retryGitHubBacklogItem(state, route.id, itemKey);
+        if (routeAttempt !== undefined) {
+          attempt = Math.max(attempt ?? 0, routeAttempt);
+          await releaseGitHubWebhookWake(ctx, `${companyId}|backlog|${route.id}|${itemKey}`);
+        }
+      }
+      await ctx.state.set(scope, state);
+      ctx.logger.warn('An agent handed a GitHub issue back to its backlog after an infrastructure failure.', {
+        companyId, agentId: runCtx.agentId, item: itemKey, attempt: attempt ?? null, reason
+      });
+      if (attempt === undefined) {
+        return buildToolSuccessResult(
+          `No retries left for ${itemKey} (${GITHUB_BACKLOG_MAX_RETRIES} used). Hand it to a maintainer now: say on the issue what kept failing.`,
+          { item: itemKey, retried: false, maxRetries: GITHUB_BACKLOG_MAX_RETRIES }
+        );
+      }
+      return buildToolSuccessResult(
+        `${itemKey} goes back to your backlog (retry ${attempt} of ${GITHUB_BACKLOG_MAX_RETRIES}); a later hourly backlog run wakes you on it again. Write nothing on GitHub about the failure; finish this run.`,
+        { item: itemKey, retried: true, attempt, maxRetries: GITHUB_BACKLOG_MAX_RETRIES }
+      );
     })
   );
 

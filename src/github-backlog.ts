@@ -14,6 +14,8 @@ export const GITHUB_BACKLOG_SCHEDULE = '17 * * * *';
 export const GITHUB_BACKLOG_ACTION = 'backlog';
 /** Items remembered per route, so each is woken once; older entries fall off. */
 export const GITHUB_BACKLOG_MEMORY_PER_ROUTE = 5000;
+/** How often an agent may hand one item back with retry_later before a maintainer has to take it. */
+export const GITHUB_BACKLOG_MAX_RETRIES = 3;
 
 function quoteLabel(label: string): string {
   return `"${label.replace(/"/g, '')}"`;
@@ -76,6 +78,8 @@ export interface GitHubBacklogState {
   day: string;
   counts: Record<string, number>;
   woken: Record<string, string[]>;
+  /** retry_later calls per `<route id>|<item>`. */
+  retries: Record<string, number>;
 }
 
 export function readGitHubBacklogState(value: unknown, day: string): GitHubBacklogState {
@@ -92,11 +96,30 @@ export function readGitHubBacklogState(value: unknown, day: string): GitHubBackl
       if (typeof count === 'number' && Number.isInteger(count) && count >= 0) counts[routeId] = count;
     }
   }
-  return { day, counts, woken };
+  const retries: Record<string, number> = {};
+  if (record.retries && typeof record.retries === 'object' && !Array.isArray(record.retries)) {
+    for (const [key, count] of Object.entries(record.retries as Record<string, unknown>)) {
+      if (typeof count === 'number' && Number.isInteger(count) && count > 0) retries[key] = count;
+    }
+  }
+  return { day, counts, woken, retries };
 }
 
 export function rememberGitHubBacklogWake(state: GitHubBacklogState, routeId: string, item: string): void {
   const items = [...(state.woken[routeId] ?? []).filter((entry) => entry !== item), item];
   state.woken[routeId] = items.slice(-GITHUB_BACKLOG_MEMORY_PER_ROUTE);
   state.counts[routeId] = (state.counts[routeId] ?? 0) + 1;
+}
+
+/**
+ * Hands an item back to a route's backlog after an infrastructure failure, so a later backlog run
+ * wakes the agent on it again. Returns the retry number, or undefined when the retries are used up.
+ */
+export function retryGitHubBacklogItem(state: GitHubBacklogState, routeId: string, item: string): number | undefined {
+  const key = `${routeId}|${item}`;
+  const used = state.retries[key] ?? 0;
+  if (used >= GITHUB_BACKLOG_MAX_RETRIES) return undefined;
+  state.retries[key] = used + 1;
+  if (state.woken[routeId]) state.woken[routeId] = state.woken[routeId].filter((entry) => entry !== item);
+  return used + 1;
 }
