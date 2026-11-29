@@ -4596,6 +4596,48 @@ test('retry_later hands an issue back to the backlog after an infrastructure fai
   }
 });
 
+test('requeue_for_agent wakes another route on an item that still matches it, once per item', async () => {
+  const { harness, invocations } = await createGitHubWebhookHarness([
+    { id: 'fix-validated-issue', event: 'issues', agentId: 'agent-engineer', repositories: ['paperclipai/example-repo'], handoffLabels: ['status: validated'], excludedLabels: ['status: in progress'] }
+  ]);
+  const labels: Record<number, string[]> = { 9: ['status: validated'], 10: ['status: validated', 'status: in progress'] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    const issue = /^\/repos\/paperclipai\/example-repo\/issues\/(\d+)$/.exec(url.pathname);
+    if (issue) {
+      const number = Number(issue[1]);
+      return jsonResponse({ number, state: 'open', title: `Bug ${number}`, html_url: `https://github.com/paperclipai/example-repo/issues/${number}`,
+        user: { login: 'reporter', type: 'User' }, author_association: 'NONE', labels: (labels[number] ?? []).map((name) => ({ name })) });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+  const steward = { companyId: 'company-1', projectId: '', agentId: 'agent-steward', runId: 'run-1' };
+  const requeue = (number: number, routeId = 'fix-validated-issue', run = steward) => harness.executeTool('requeue_for_agent', {
+    repository: 'paperclipai/example-repo', number, routeId, reason: 'status: validated for 9 days and no pull request links it'
+  }, run);
+  try {
+    const first = await requeue(9);
+    assert.ok(!first.error, String(first.error));
+    assert.equal(invocations.length, 1);
+    assert.equal(invocations[0].agentId, 'agent-engineer');
+    assert.match(invocations[0].prompt, /Requeued by the Steward because it stalled: status: validated for 9 days/);
+
+    const again = await requeue(9);
+    assert.match(String(again.content), /already requeued .* Hand it to a person/);
+    assert.equal(invocations.length, 1, 'an item is requeued once per route');
+
+    assert.match(String((await requeue(10)).error), /does not match route fix-validated-issue now \(excluded_label\)/);
+    assert.match(String((await requeue(9, 'nope')).error), /No issues or ci_completed route/);
+    assert.match(String((await requeue(9, 'fix-validated-issue', { ...steward, agentId: 'agent-engineer' })).error), /use retry_later/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('the backlog job wakes a ci_completed route only for pull requests whose CI finished', async () => {
   const { harness, invocations } = await createGitHubWebhookHarness();
   const config = await harness.ctx.config.get('company-1') as Record<string, unknown>;

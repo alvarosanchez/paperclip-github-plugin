@@ -1866,6 +1866,9 @@ async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
 }
 
 const GITHUB_BACKLOG_STATE_KEY = 'paperclip-github-plugin-backlog';
+const GITHUB_REQUEUE_STATE_KEY = 'paperclip-github-plugin-requeues';
+/** Requeues remembered per company, so an item is requeued once per route. */
+const GITHUB_REQUEUE_MEMORY = 2000;
 const GITHUB_BACKLOG_SEARCH_PAGE_SIZE = 50;
 /** Pages read per query and hour, so items that were woken or do not match do not hide older ones. */
 const GITHUB_BACKLOG_SEARCH_PAGES = 5;
@@ -5398,6 +5401,94 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       return buildToolSuccessResult(
         `${itemKey} goes back to your backlog (retry ${attempt} of ${GITHUB_BACKLOG_MAX_RETRIES}); a later hourly backlog run wakes you on it again. Write nothing on GitHub about the failure; finish this run.`,
         { item: itemKey, retried: true, attempt, maxRetries: GITHUB_BACKLOG_MAX_RETRIES }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'requeue_for_agent',
+    getGitHubAgentToolDeclaration('requeue_for_agent'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const number = normalizeToolPositiveInteger(input.number);
+      const routeId = normalizeOptionalToolString(input.routeId);
+      const reason = normalizeOptionalToolString(input.reason)?.replace(/\s+/g, ' ').slice(0, 300);
+      if (!number || !routeId || !reason) {
+        throw new Error('number, routeId and reason are required.');
+      }
+      const companyId = normalizeCompanyId(runCtx.companyId);
+      if (!companyId) {
+        throw new Error('A company is required.');
+      }
+      const config = await getResolvedConfig(ctx, companyId);
+      const route = (config.githubEventRoutesByCompanyId?.[companyId] ?? []).find((entry) => entry.id === routeId);
+      if (!route || (route.event !== 'issues' && route.event !== 'ci_completed')) {
+        throw new Error(`No issues or ci_completed route has the id "${routeId}".`);
+      }
+      if (route.agentId === runCtx.agentId) {
+        throw new Error('requeue_for_agent wakes another agent; use retry_later for your own work.');
+      }
+      const repositoryName = `${repository.owner}/${repository.repo}`.toLowerCase();
+      const itemKey = `${repositoryName}#${number}`;
+      const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_REQUEUE_STATE_KEY };
+      const saved = await ctx.state.get(scope);
+      const requeued: Record<string, string> = isPlainRecord(saved) && isPlainRecord(saved.requeued)
+        ? Object.fromEntries(Object.entries(saved.requeued).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+        : {};
+      const requeueKey = `${route.id}|${itemKey}`;
+      if (requeued[requeueKey]) {
+        return buildToolSuccessResult(
+          `${itemKey} was already requeued for ${route.id} on ${requeued[requeueKey].slice(0, 10)} and stalled again. Hand it to a person instead.`,
+          { item: itemKey, route: route.id, requeued: false, previous: requeued[requeueKey] }
+        );
+      }
+
+      const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'requeue_for_agent' });
+      let subject: GitHubEventSubject | undefined;
+      if (route.event === 'issues') {
+        const { data: issue } = await octokit.rest.issues.get({
+          owner: repository.owner,
+          repo: repository.repo,
+          issue_number: number,
+          headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+        });
+        if (issue.state !== 'open') {
+          throw new Error(`${itemKey} is closed; nothing to requeue.`);
+        }
+        subject = await describeGitHubBacklogItem(octokit, route, repositoryName, issue as unknown as Record<string, unknown>, config.githubAppsByCompanyId?.[companyId]?.slug);
+      } else {
+        subject = await describeGitHubBacklogItem(octokit, route, repositoryName, { number }, config.githubAppsByCompanyId?.[companyId]?.slug);
+      }
+      const mismatch = subject ? explainGitHubBacklogMismatch(route, subject, config.githubAppsByCompanyId?.[companyId]?.slug) : 'not_ready';
+      if (!subject || mismatch) {
+        throw new Error(`${itemKey} does not match route ${route.id} now (${mismatch}), so its agent would not act on it.`);
+      }
+
+      const key = `${companyId}|requeue|${route.id}|${itemKey}`;
+      if (!await claimGitHubWebhookWake(ctx, key)) {
+        throw new Error(`${itemKey} is already being requeued for ${route.id}.`);
+      }
+      const wakeSubject: GitHubEventSubject = { ...subject, action: 'requeued' };
+      try {
+        await wakeGitHubAgentThroughIssue(ctx, {
+          companyId,
+          route,
+          subject: wakeSubject,
+          prompt: `${renderGitHubEventPrompt(route, wakeSubject)}\n\nRequeued by the Steward because it stalled: ${reason}`,
+          reason: `github:${subject.event}.requeued`
+        });
+      } catch (error) {
+        await releaseGitHubWebhookWake(ctx, key);
+        throw error;
+      }
+      requeued[requeueKey] = new Date().toISOString();
+      const kept = Object.entries(requeued).sort((left, right) => left[1].localeCompare(right[1])).slice(-GITHUB_REQUEUE_MEMORY);
+      await ctx.state.set(scope, { requeued: Object.fromEntries(kept) });
+      ctx.logger.info('An agent requeued a stalled GitHub item for another route.', { companyId, agentId: runCtx.agentId, route: route.id, item: itemKey, reason });
+      return buildToolSuccessResult(
+        `${itemKey} is requeued: the agent of ${route.id} is woken on it now. This happens once per item and route.`,
+        { item: itemKey, route: route.id, requeued: true }
       );
     })
   );
