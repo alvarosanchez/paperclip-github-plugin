@@ -87,6 +87,11 @@ export interface GitHubEventRoute {
   backlogPerDay?: number;
   /** At most this many wakes a day for each external author (by UTC day). No limit when unset. */
   maxWakesPerExternalAuthorPerDay?: number;
+  /**
+   * `issues` and `pull_request` routes: labels the App adds to the item once the route woke its
+   * agent, so the wake shows on GitHub (for example `status: acknowledged` on maintainers' issues).
+   */
+  addLabels: string[];
   instructions?: string;
 }
 
@@ -202,6 +207,13 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
     if (handoffLabels.length > 0 && !LABEL_EVENTS.has(routeEvent)) {
       throw new Error(`${label}: handoffLabels only apply to issues and pull_request routes.`);
     }
+    const addLabels = normalizeStringList(record.addLabels);
+    if (addLabels.length > 0 && !LABEL_EVENTS.has(routeEvent)) {
+      throw new Error(`${label}: addLabels only apply to issues and pull_request routes.`);
+    }
+    if (addLabels.length > 10) {
+      throw new Error(`${label}: addLabels takes at most 10 labels.`);
+    }
 
     let maxWakesPerExternalAuthorPerDay: number | undefined;
     if (record.maxWakesPerExternalAuthorPerDay !== undefined && record.maxWakesPerExternalAuthorPerDay !== null) {
@@ -232,6 +244,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       authorTrust: authorTrust as GitHubRouteAuthorTrust,
       handoffLabels,
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
+      addLabels,
       ...(backlogPerDay ? { backlogPerDay } : {}),
       ...(maxWakesPerExternalAuthorPerDay ? { maxWakesPerExternalAuthorPerDay } : {}),
       ...(instructions ? { instructions } : {})
@@ -308,6 +321,12 @@ export interface GitHubEventSubject {
     conclusion?: string;
     source: string;
   };
+}
+
+/** The route's labels the item does not carry yet, in the route's spelling. */
+export function getGitHubRouteLabelsToAdd(route: GitHubEventRoute, subject: GitHubEventSubject): string[] {
+  const present = new Set(subject.labels.map((label) => label.toLowerCase()));
+  return route.addLabels.filter((label) => !present.has(label.toLowerCase()));
 }
 
 function labelNames(value: unknown): string[] {

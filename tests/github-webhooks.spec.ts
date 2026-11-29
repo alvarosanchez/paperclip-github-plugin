@@ -75,7 +75,8 @@ test('normalizeGitHubEventRoutes applies defaults and rejects invalid routes', (
     requireMention: true,
     authorTrust: 'any',
     handoffLabels: [],
-    ownPullRequestsOnly: false
+    ownPullRequestsOnly: false,
+    addLabels: []
   });
 
   assert.throws(() => normalizeGitHubEventRoutes({}), /JSON array/);
@@ -86,6 +87,8 @@ test('normalizeGitHubEventRoutes applies defaults and rejects invalid routes', (
     () => normalizeGitHubEventRoutes([{ id: 'x', event: 'issues', agentId: 'a' }, { id: 'x', event: 'issues', agentId: 'b' }]),
     /used twice/
   );
+
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a', addLabels: ['x'] }]), /addLabels only apply/);
 
   assert.deepEqual(
     normalizeGitHubEventRoutesLenient([{ event: 'push' }, { id: 'ok', event: 'issues', agentId: 'a' }]).map((entry) => entry.id),
