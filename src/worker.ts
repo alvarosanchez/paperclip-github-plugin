@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Octokit } from '@octokit/rest';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
 import { getGitHubAgentToolDeclaration } from './github-agent-tools.ts';
+import { assertAgentBranch, pushAgentBranchFiles } from './github-branch-publish.ts';
 import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
@@ -4919,6 +4920,90 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
             isDraft: currentResponse.data.draft,
             baseRefName: currentResponse.data.base.ref,
             ...(labels ? { labels } : {})
+          }
+        }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'push_branch_files',
+    getGitHubAgentToolDeclaration('push_branch_files'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'push_branch_files', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'push_branch_files', repository);
+      const result = await pushAgentBranchFiles(octokit, {
+        owner: repository.owner,
+        repo: repository.repo,
+        branch: typeof input.branch === 'string' ? input.branch : '',
+        baseBranch: normalizeOptionalToolString(input.baseBranch),
+        expectedHeadSha: normalizeOptionalToolString(input.expectedHeadSha),
+        message: typeof input.message === 'string' ? input.message : '',
+        files: input.files as never
+      });
+      return buildToolSuccessResult(
+        `${result.created ? 'Created' : 'Updated'} ${result.branch} in ${formatRepositoryLabel(repository)} at ${result.commitSha} (${result.files} file${result.files === 1 ? '' : 's'}).`,
+        { repository: repository.url, ...result }
+      );
+    })
+  );
+
+  ctx.tools.register(
+    'create_pull_request',
+    getGitHubAgentToolDeclaration('create_pull_request'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'create_pull_request', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const head = assertAgentBranch(typeof input.head === 'string' ? input.head : '', 'head');
+      const base = normalizeOptionalToolString(input.base);
+      const title = normalizeOptionalToolString(input.title);
+      if (!base || !title) {
+        throw new Error('base and title are required.');
+      }
+      const body = typeof input.body === 'string'
+        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', normalizeOptionalToolString(input.llmModel))
+        : undefined;
+      if (!body) {
+        throw new Error('body is required.');
+      }
+      const octokit = await createAgentToolOctokit(runCtx, 'create_pull_request', repository);
+      const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
+      const response = await octokit.rest.pulls.create({
+        owner: repository.owner,
+        repo: repository.repo,
+        head,
+        base,
+        title,
+        body,
+        draft: input.draft === true,
+        headers
+      });
+      const requestedLabels = Array.isArray(input.labels) ? normalizeToolStringArray(input.labels) : [];
+      let labels: string[] = [];
+      if (requestedLabels.length > 0) {
+        const labelResponse = await octokit.rest.issues.addLabels({
+          owner: repository.owner,
+          repo: repository.repo,
+          issue_number: response.data.number,
+          labels: requestedLabels,
+          headers
+        });
+        labels = (labelResponse.data ?? []).map((label) => label?.name ?? '').filter(Boolean);
+      }
+      return buildToolSuccessResult(
+        `Opened pull request #${response.data.number} in ${formatRepositoryLabel(repository)}: ${response.data.html_url}`,
+        {
+          repository: repository.url,
+          pullRequest: {
+            number: response.data.number,
+            title: response.data.title,
+            url: response.data.html_url,
+            isDraft: response.data.draft ?? false,
+            headRefName: response.data.head.ref,
+            headSha: response.data.head.sha,
+            baseRefName: response.data.base.ref,
+            labels
           }
         }
       );

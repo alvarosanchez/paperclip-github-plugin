@@ -110,6 +110,9 @@ const organizationProjectTargetSchema = {
   ]
 } as const;
 
+/** Branches agents may create and push to. Everything else, default branches included, is refused. */
+export const GITHUB_AGENT_BRANCH_PREFIX = 'agent/';
+
 export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'search_repository_items',
@@ -815,8 +818,74 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         }
       }
     }
+  },
+  {
+    name: 'push_branch_files',
+    displayName: 'Push Branch Files',
+    description: `Commit file changes to an ${GITHUB_AGENT_BRANCH_PREFIX}* branch as the GitHub App, creating the branch from baseBranch when it does not exist. Refuses other branches, paths outside the repository and .github/workflows.`,
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'branch', 'message', 'files'],
+      properties: {
+        repository: repositoryProperty,
+        branch: {
+          type: 'string',
+          description: `Branch to push to. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}, for example ${GITHUB_AGENT_BRANCH_PREFIX}issue-123.`
+        },
+        baseBranch: {
+          type: 'string',
+          description: 'Branch to start from when the branch does not exist yet. Required then, ignored otherwise.'
+        },
+        expectedHeadSha: {
+          type: 'string',
+          description: 'When given, the push is refused unless the branch is still at this commit, so a concurrent push is not overwritten.'
+        },
+        message: {
+          type: 'string',
+          minLength: 1,
+          description: 'Commit message.'
+        },
+        files: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['path'],
+            properties: {
+              path: { type: 'string', description: 'Repository-relative path.' },
+              content: { type: 'string', description: 'The whole new UTF-8 content of the file.' },
+              delete: { type: 'boolean', description: 'True removes the file. Then content must be absent.' }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    name: 'create_pull_request',
+    displayName: 'Create Pull Request',
+    description: `Open a pull request from an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the same repository. The plugin appends an AI-authorship footer to the body and includes llmModel when supplied.`,
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'head', 'base', 'title', 'body'],
+      properties: {
+        repository: repositoryProperty,
+        head: { type: 'string', description: `Branch with the changes. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}.` },
+        base: { type: 'string', description: 'Branch to merge into.' },
+        title: { type: 'string', minLength: 1 },
+        body: { type: 'string', minLength: 1, description: 'Pull request description.' },
+        llmModel: llmModelProperty,
+        draft: { type: 'boolean', description: 'Open as a draft. Defaults to false.' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Labels to add once it is open.' }
+      }
+    }
   }
 ];
+
 
 export function getGitHubAgentToolDeclaration(name: string): PluginToolDeclaration {
   const declaration = GITHUB_AGENT_TOOLS.find((entry) => entry.name === name);

@@ -152,10 +152,12 @@ test('manifest registers the settings page, the GitHub webhook, the wake sweep a
     assert.ok(!manifest.capabilities.includes(capability as never), `${capability} is not used`);
   }
   const toolNames = (manifest.tools ?? []).map((tool) => tool.name);
-  for (const removed of ['create_pull_request', 'link_github_item', 'get_issue_interaction_summary']) {
+  for (const removed of ['link_github_item', 'get_issue_interaction_summary']) {
     assert.ok(!toolNames.includes(removed), `${removed} worked on Paperclip issues`);
   }
-  assert.ok(toolNames.includes('submit_pull_request_review'));
+  for (const name of ['submit_pull_request_review', 'push_branch_files', 'create_pull_request']) {
+    assert.ok(toolNames.includes(name), name);
+  }
   assert.doesNotMatch(JSON.stringify(GITHUB_AGENT_TOOLS), /paperclipIssueId/);
 });
 
@@ -4160,6 +4162,85 @@ test('get_pull_request returns the pull request labels', async () => {
     const data = result.data as { pullRequest: { labels: string[]; headSha: string } };
     assert.deepEqual(data.pullRequest.labels, ['risk-tier: T1', 'type: bug']);
     assert.equal(data.pullRequest.headSha, 'abc123');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_pull_request opens a pull request from an agent branch with the AI footer and labels', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let created: Record<string, unknown> | undefined;
+  let labelled: unknown;
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls' && init?.method === 'POST') {
+      created = getJsonRequestBody(init) as Record<string, unknown>;
+      return jsonResponse({
+        number: 21,
+        title: created.title,
+        html_url: 'https://github.com/paperclipai/example-repo/pull/21',
+        draft: created.draft,
+        head: { ref: created.head, sha: 'def456' },
+        base: { ref: created.base }
+      }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/21/labels' && init?.method === 'POST') {
+      labelled = getJsonRequestBody(init);
+      return jsonResponse([{ name: 'type: bug' }]);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('create_pull_request', {
+      repository: 'paperclipai/example-repo',
+      head: 'agent/issue-12',
+      base: '4.7.x',
+      title: 'Fix the lookup',
+      body: 'Fixes #12',
+      llmModel: 'gpt-6.2-sol',
+      draft: true,
+      labels: ['type: bug']
+    }, { companyId: 'company-1', projectId: 'project-1' });
+
+    assert.ok(!result.error, String(result.error));
+    assert.equal(created?.head, 'agent/issue-12');
+    assert.equal(created?.draft, true);
+    assert.match(String(created?.body), /^Fixes #12\n\n---\n###### ✨ This pull request description was AI-generated using gpt-6\.2-sol/);
+    assert.deepEqual((labelled as { labels: string[] }).labels, ['type: bug']);
+    assert.deepEqual((result.data as { pullRequest: { number: number; labels: string[] } }).pullRequest.labels, ['type: bug']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_pull_request and push_branch_files refuse branches outside agent/ before calling GitHub', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    throw new Error('GitHub must not be called');
+  };
+
+  try {
+    const pullRequest = await harness.executeTool('create_pull_request', {
+      repository: 'paperclipai/example-repo', head: 'main', base: '4.7.x', title: 'x', body: 'y'
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(pullRequest.error), /head must be a branch under agent\//);
+
+    const push = await harness.executeTool('push_branch_files', {
+      repository: 'paperclipai/example-repo', branch: '4.7.x', message: 'x', files: [{ path: 'a', content: 'b' }]
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(push.error), /branch must be a branch under agent\//);
+
+    const workflow = await harness.executeTool('push_branch_files', {
+      repository: 'paperclipai/example-repo', branch: 'agent/x', baseBranch: 'main', message: 'x', files: [{ path: '.github/workflows/ci.yml', content: 'b' }]
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(workflow.error), /agents may not change/);
+    assert.equal(requests, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
