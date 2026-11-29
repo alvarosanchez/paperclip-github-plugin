@@ -67,10 +67,9 @@ const GITHUB_API_VERSION = '2026-03-10';
 const PROJECT_PULL_REQUEST_GITHUB_INSIGHT_CACHE_TTL_MS = 60 * 60_000;
 const GITHUB_SECONDARY_RATE_LIMIT_FALLBACK_MS = 60_000;
 const MISSING_GITHUB_ACCESS_MESSAGE = 'Configure GitHub access (a GitHub App or a token) in the plugin settings first.';
-const AI_AUTHORED_FOOTER_MARKDOWN_PREFIX = '###### \u2728 This ';
 const AI_AUTHORED_LEGACY_FOOTER_PATTERN = /\n\n---\nCreated by a Paperclip AI agent(?: using [^\n]+)?\.\s*$/;
 const AI_AUTHORED_MARKDOWN_FOOTER_PATTERN =
-  /\n\n---\n###### ✨ This (?:comment|issue description|pull request description) was AI-generated(?: using [^\n]+)?\s*$/;
+  /\n\n---\n###### ✨ This (?:comment|review|issue description|pull request description) was AI-generated(?: using [^\n]+)?\s*$/;
 const MAX_PULL_REQUEST_ASSET_BYTES = 10 * 1024 * 1024;
 const DEFAULT_PULL_REQUEST_ASSET_MIME_TYPE = 'application/octet-stream';
 const PULL_REQUEST_ASSET_MIME_TYPE_BY_EXTENSION: Record<string, string> = {
@@ -153,7 +152,6 @@ interface GitHubRateLimitPauseDetails {
   resource?: string;
 }
 
-type AiAuthorshipFooterSubject = 'comment' | 'review' | 'issue description' | 'pull request description';
 
 type GitHubPullRequestStatusSnapshotCache = Map<string, GitHubPullRequestStatusSnapshot>;
 
@@ -3827,35 +3825,19 @@ function stripAiAuthorshipFooter(body: string): string {
   }
 }
 
-function formatAiAuthorshipFooter(subject: AiAuthorshipFooterSubject, llmModel?: string): string {
-  const trimmedModel = llmModel?.trim();
-  return `\n\n---\n${AI_AUTHORED_FOOTER_MARKDOWN_PREFIX}${subject} was AI-generated${trimmedModel ? ` using ${trimmedModel}` : ''}`;
-}
-
-function appendAiAuthorshipFooter(
-  body: string,
-  subject: AiAuthorshipFooterSubject,
-  llmModel?: string
-): string {
+/** Trims an agent-written body and drops any AI footer an earlier plugin version appended. */
+function prepareAgentBody(body: string): string {
   const trimmedBody = stripAiAuthorshipFooter(body).trim();
   if (!trimmedBody) {
     throw new Error('Comment body cannot be empty.');
   }
 
-  return `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}`;
+  return trimmedBody;
 }
 
-function appendOptionalAiAuthorshipFooter(
-  body: string,
-  subject: AiAuthorshipFooterSubject,
-  llmModel?: string
-): string | undefined {
-  const trimmedBody = stripAiAuthorshipFooter(body).trim();
-  if (!trimmedBody) {
-    return undefined;
-  }
-
-  return `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}`;
+/** Like prepareAgentBody, but a body that is empty after trimming means "leave it unchanged". */
+function prepareOptionalAgentBody(body: string): string | undefined {
+  return stripAiAuthorshipFooter(body).trim() || undefined;
 }
 
 type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES';
@@ -4727,9 +4709,8 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const title = Object.prototype.hasOwnProperty.call(input, 'title') && typeof input.title === 'string'
         ? input.title
         : undefined;
-      const llmModel = normalizeOptionalToolString(input.llmModel);
       const body = Object.prototype.hasOwnProperty.call(input, 'body') && typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'issue description', llmModel)
+        ? prepareOptionalAgentBody(input.body)
         : undefined;
       const milestoneNumber = Object.prototype.hasOwnProperty.call(input, 'milestoneNumber')
         ? input.milestoneNumber === null
@@ -4910,7 +4891,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const input = getToolInputRecord(params);
       const target = await resolveGitHubIssueToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'add_issue_comment', target.repository);
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel));
+      const body = prepareAgentBody(String(input.body ?? ''));
       const response = await octokit.rest.issues.createComment({
         owner: target.repository.owner,
         repo: target.repository.repo,
@@ -5007,9 +4988,8 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const title = Object.prototype.hasOwnProperty.call(input, 'title') && typeof input.title === 'string'
         ? input.title
         : undefined;
-      const llmModel = normalizeOptionalToolString(input.llmModel);
       const body = Object.prototype.hasOwnProperty.call(input, 'body') && typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', llmModel)
+        ? prepareOptionalAgentBody(input.body)
         : undefined;
       const base = normalizeOptionalToolString(input.base);
       const state = input.state === 'open' || input.state === 'closed' ? input.state : undefined;
@@ -5134,7 +5114,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         throw new Error('base and title are required.');
       }
       const body = typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', normalizeOptionalToolString(input.llmModel))
+        ? prepareOptionalAgentBody(input.body)
         : undefined;
       if (!body) {
         throw new Error('body is required.');
@@ -5419,7 +5399,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         throw new Error('threadId is required.');
       }
 
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel));
+      const body = prepareAgentBody(String(input.body ?? ''));
       const octokit = await createAgentToolOctokit(runCtx, 'reply_to_review_thread');
       const response = await octokit.graphql<GitHubAddPullRequestReviewThreadReplyMutationResult>(
         GITHUB_ADD_PULL_REQUEST_REVIEW_THREAD_REPLY_MUTATION,
@@ -5559,7 +5539,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const input = getToolInputRecord(params);
       const event = normalizePullRequestReviewEvent(input.event);
       const comments = normalizePullRequestReviewComments(input.comments);
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'review', normalizeOptionalToolString(input.llmModel));
+      const body = prepareAgentBody(String(input.body ?? ''));
       const commitId = normalizeOptionalToolString(input.commitId);
       const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'submit_pull_request_review', target.repository);
