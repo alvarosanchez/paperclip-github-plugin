@@ -155,7 +155,7 @@ test('manifest registers the settings page, the GitHub webhook, the wake sweep a
   for (const removed of ['link_github_item', 'get_issue_interaction_summary']) {
     assert.ok(!toolNames.includes(removed), `${removed} worked on Paperclip issues`);
   }
-  for (const name of ['submit_pull_request_review', 'push_branch_files', 'create_pull_request', 'delete_agent_branch']) {
+  for (const name of ['submit_pull_request_review', 'push_branch_files', 'create_pull_request', 'delete_agent_branch', 'approve_pull_request_workflows']) {
     assert.ok(toolNames.includes(name), name);
   }
   assert.doesNotMatch(JSON.stringify(GITHUB_AGENT_TOOLS), /paperclipIssueId/);
@@ -3714,6 +3714,105 @@ test('An external author gets at most the route limit of wakes a day', async () 
   const external = invocations.filter((wake) => wake.agentId === 'agent-reviewer');
   assert.equal(external.length, 3, 'two for spammer, one for another external author, none for a maintainer');
   assert.equal(invocations.filter((wake) => wake.agentId === 'agent-triage').length, 5, 'routes without a limit are not limited');
+});
+
+test('a fork pull request workflow run waiting for approval wakes the approval route once, not the CI route', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness([
+    { id: 'approve-fork-ci', event: 'ci_approval_requested', agentId: 'agent-reviewer', authorTrust: 'external' }
+  ]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/commits/c0ffee/pulls') {
+      return jsonResponse([{ number: 9, state: 'open', head: { sha: 'c0ffee' } }]);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/9') {
+      return jsonResponse({
+        number: 9, state: 'open', title: 'Fix a typo', html_url: 'https://github.com/paperclipai/example-repo/pull/9', draft: false,
+        user: { login: 'newcomer', type: 'User' }, author_association: 'FIRST_TIME_CONTRIBUTOR', labels: [],
+        head: { sha: 'c0ffee', repo: { full_name: 'newcomer/example-repo' } }, base: { ref: 'main', repo: { full_name: 'paperclipai/example-repo' } }
+      });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  const waiting = (id: number) => ({
+    action: 'completed',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'newcomer' },
+    workflow_run: { id, head_sha: 'c0ffee', head_branch: 'patch-1', conclusion: 'action_required', pull_requests: [], head_repository: { owner: { login: 'newcomer' } } }
+  });
+
+  try {
+    await deliver('workflow_run', waiting(1));
+    await deliver('workflow_run', waiting(2));
+    assert.equal(invocations.length, 1, 'every workflow of the commit waits at once; one wake covers them');
+    assert.equal(invocations[0].agentId, 'agent-reviewer');
+    assert.match(invocations[0].prompt, /GitHub event: ci_approval_requested\.completed/);
+    assert.match(invocations[0].prompt, /wait for approval before they can run/);
+    assert.doesNotMatch(invocations[0].prompt, /Route: review/, 'the ci_completed route is not woken by a run that never ran');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('approve_pull_request_workflows approves waiting runs of a safe fork pull request and refuses a risky one', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  const approved: string[] = [];
+  let files: Array<Record<string, unknown>> = [{ filename: 'src/main/java/Foo.java', status: 'modified', additions: 3, deletions: 1, patch: '@@' }];
+  let fork = true;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/9') {
+      return jsonResponse({
+        number: 9, state: 'open', changed_files: files.length,
+        head: { sha: 'c0ffee', repo: { full_name: fork ? 'newcomer/example-repo' : 'paperclipai/example-repo' } },
+        base: { ref: 'main', repo: { full_name: 'paperclipai/example-repo' } }
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/9/files') {
+      return jsonResponse(files);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/actions/runs' && (init?.method ?? 'GET') === 'GET') {
+      assert.equal(url.searchParams.get('status'), 'action_required');
+      assert.equal(url.searchParams.get('head_sha'), 'c0ffee');
+      return jsonResponse({ total_count: 3, workflow_runs: [
+        { id: 11, head_sha: 'c0ffee', head_repository: { full_name: 'newcomer/example-repo' } },
+        { id: 12, head_sha: 'c0ffee', head_repository: { full_name: 'newcomer/example-repo' } },
+        { id: 13, head_sha: 'c0ffee', head_repository: { full_name: 'someone-else/example-repo' } }
+      ] });
+    }
+    const approve = url.pathname.match(/^\/repos\/paperclipai\/example-repo\/actions\/runs\/(\d+)\/approve$/);
+    if (approve && init?.method === 'POST') {
+      approved.push(approve[1]);
+      return jsonResponse({}, 201);
+    }
+    throw new Error(`Unexpected GitHub request: ${init?.method ?? 'GET'} ${url.toString()}`);
+  };
+  const run = () => harness.executeTool('approve_pull_request_workflows', { repository: 'paperclipai/example-repo', pullRequestNumber: 9 }, { companyId: 'company-1', projectId: 'project-1' });
+
+  try {
+    const safe = await run();
+    assert.ok(!safe.error, String(safe.error));
+    assert.deepEqual(approved, ['11', '12'], 'only runs of the pull request head repository');
+    assert.match(String(safe.content), /Approved 2 workflow run/);
+
+    files = [...files, { filename: '.github/workflows/ci.yml', status: 'modified', additions: 1, deletions: 0, patch: '@@' }];
+    const risky = await run();
+    assert.ok(!risky.error, String(risky.error));
+    assert.match(String(risky.content), /Approved nothing .*CI definitions/);
+    assert.deepEqual(approved, ['11', '12']);
+
+    fork = false;
+    const own = await run();
+    assert.match(String(own.content), /not from a fork/);
+    assert.deepEqual(approved, ['11', '12']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('GitHub CI webhooks wake the reviewer once when every other check on the PR head has finished', async () => {

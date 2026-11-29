@@ -900,6 +900,20 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
+    name: 'approve_pull_request_workflows',
+    displayName: 'Approve Fork Pull Request Workflows',
+    description: 'Approve the workflow runs that GitHub holds for approval on a pull request from a fork (first-time contributors). A fixed gate refuses, and approves nothing, when the pull request changes CI definitions (.github/), Gradle build files, gradle/, buildSrc/, the wrapper, scripts or binaries, or more than 100 files or 2000 lines; the reasons are returned so a maintainer can decide. Read the diff yourself first: the gate is the floor, not the whole check.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'pullRequestNumber'],
+      properties: {
+        repository: repositoryProperty,
+        pullRequestNumber: pullRequestNumberProperty
+      }
+    }
+  },
+  {
     name: 'run_in_sandbox',
     displayName: 'Run In Build Sandbox',
     description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to one of your agent branches first; the sandbox runs what is on GitHub.',
