@@ -5104,6 +5104,45 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
   );
 
   ctx.tools.register(
+    'delete_agent_branch',
+    getGitHubAgentToolDeclaration('delete_agent_branch'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'delete_agent_branch', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const branch = assertAgentBranch(typeof input.branch === 'string' ? input.branch : '', 'branch');
+      const octokit = await createAgentToolOctokit(runCtx, 'delete_agent_branch', repository);
+      const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
+      const { data: openPullRequests } = await octokit.rest.pulls.list({
+        owner: repository.owner,
+        repo: repository.repo,
+        state: 'open',
+        head: `${repository.owner}:${branch}`,
+        per_page: 1,
+        headers
+      });
+      if (openPullRequests.length > 0) {
+        throw new Error(`${branch} is the head of open pull request #${openPullRequests[0].number}; it is not deleted.`);
+      }
+      let deleted = true;
+      try {
+        await octokit.rest.git.deleteRef({ owner: repository.owner, repo: repository.repo, ref: `heads/${branch}`, headers });
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        if (status !== 404 && status !== 422) {
+          throw error;
+        }
+        deleted = false;
+      }
+      return buildToolSuccessResult(
+        deleted
+          ? `Deleted ${branch} in ${formatRepositoryLabel(repository)}.`
+          : `${branch} does not exist in ${formatRepositoryLabel(repository)}; nothing to delete.`,
+        { repository: repository.url, branch, deleted }
+      );
+    })
+  );
+
+  ctx.tools.register(
     'create_pull_request',
     getGitHubAgentToolDeclaration('create_pull_request'),
     async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'create_pull_request', params, runCtx, async () => {

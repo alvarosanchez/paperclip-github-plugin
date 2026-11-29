@@ -886,6 +886,20 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
+    name: 'delete_agent_branch',
+    displayName: 'Delete Agent Branch',
+    description: `Delete an ${GITHUB_AGENT_BRANCH_PREFIX}* branch of the repository that is no longer needed, such as a reproduction that did not reproduce or a fix that was abandoned, so no branches are left behind. Refuses other branches and a branch that an open pull request uses. Deleting a branch that is already gone succeeds.`,
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'branch'],
+      properties: {
+        repository: repositoryProperty,
+        branch: { type: 'string', description: `Branch to delete. Must start with ${GITHUB_AGENT_BRANCH_PREFIX}.` }
+      }
+    }
+  },
+  {
     name: 'run_in_sandbox',
     displayName: 'Run In Build Sandbox',
     description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to an agent/* branch first; the sandbox runs what is on GitHub.',
