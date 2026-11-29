@@ -26,7 +26,7 @@ export const GITHUB_WAKE_RECHECK_AFTER_MS = 10 * 60 * 1000;
 
 const OPEN_WAKE_STATUSES = ['todo', 'in_progress', 'blocked'] as const;
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'scheduled_retry', 'running']);
-const LIST_PAGE_LIMIT = 200;
+const LIST_LIMIT = 1000;
 
 type WakeIssueContext = Pick<PluginContext, 'issues' | 'state' | 'logger'>;
 type WakeIssue = Awaited<ReturnType<PluginContext['issues']['list']>>[number];
@@ -62,25 +62,29 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Wake issues use an operation origin, which the host leaves out of lists unless asked. */
+/**
+ * Wake issues use an operation origin, which the host lists only when a filter such as
+ * `originKind` asks for it. Paperclip 2026.1117 applies `offset` twice (in SQL and again in
+ * memory), so one large page is read instead of paging, and a full page is logged.
+ */
 async function listWakeIssues(
   ctx: WakeIssueContext,
   filter: { companyId: string; status: WakeIssue['status']; originId?: string }
 ): Promise<WakeIssue[]> {
-  const all: WakeIssue[] = [];
-  for (let offset = 0; ; offset += LIST_PAGE_LIMIT) {
-    const page = await ctx.issues.list({
-      ...filter,
-      originKind: GITHUB_WAKE_ISSUE_ORIGIN_KIND,
-      includePluginOperations: true,
-      limit: LIST_PAGE_LIMIT,
-      offset
+  const issues = await ctx.issues.list({
+    ...filter,
+    originKind: GITHUB_WAKE_ISSUE_ORIGIN_KIND,
+    includePluginOperations: true,
+    limit: LIST_LIMIT
+  });
+  if (issues.length >= LIST_LIMIT) {
+    ctx.logger.warn('More GitHub wake issues have this status than one sweep reads; the rest are not reconciled.', {
+      companyId: filter.companyId,
+      status: filter.status,
+      limit: LIST_LIMIT
     });
-    all.push(...page);
-    if (page.length < LIST_PAGE_LIMIT) {
-      return all;
-    }
   }
+  return issues;
 }
 
 function toTime(value: Date | string | null | undefined): number {
