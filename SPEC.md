@@ -41,6 +41,7 @@ Saving one company's settings MUST NOT change another company's.
 - A route with `ownPullRequestsOnly` MUST match only pull requests whose author is the App.
 - The `wakes.backlog` job MUST wake a route with `backlogPerDay` at most that many times per UTC day, each open item at most once per route, only for items that pass the route's filters, and for `ci_completed` routes only when CI has finished on the head, sharing the webhook's per-commit dedupe key.
 - `retry_later` MUST only hand an issue back to `issues` routes with `backlogPerDay` of the calling agent, at most 3 times per route and issue, after which it MUST report that no retries are left.
+- `addLabels` MUST be added by the App only after the wake succeeded, on webhook and backlog wakes alike, MUST skip labels the item already has, and MUST NOT undo the wake when adding fails.
 - `maxWakesPerExternalAuthorPerDay` MUST count wakes per route and external author by UTC day in company state, and MUST NOT apply to handoff routes.
 - The wake prompt MUST mark GitHub text as untrusted and MUST state the author's trust level, and the commenter's on comment events.
 

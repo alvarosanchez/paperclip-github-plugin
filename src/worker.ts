@@ -13,6 +13,7 @@ import { getSandboxRun, isFullCommitSha, normalizeSandboxRunInput, normalizeSand
 import {
   describeGitHubCiCompletion,
   isGitHubCiApprovalRequest,
+  getGitHubRouteLabelsToAdd,
   describeGitHubEvent,
   getGitHubTrustLevel,
   isGitHubHandoffRoute,
@@ -1663,6 +1664,43 @@ async function resolveGitHubCiSubjects(
  * agent of every matching route once. Throwing makes the host record a failed delivery, which
  * GitHub shows on the App's delivery log, so only signature and configuration problems throw.
  */
+/**
+ * Adds a route's `addLabels` to the item it just woke an agent for. A failure is logged and never
+ * undoes the wake: the label only makes the wake visible on GitHub.
+ */
+async function addGitHubRouteLabels(
+  ctx: PluginSetupContext,
+  companyId: string,
+  route: GitHubEventRoute,
+  subject: GitHubEventSubject,
+  octokit?: Octokit
+): Promise<void> {
+  const labels = getGitHubRouteLabelsToAdd(route, subject);
+  if (labels.length === 0) {
+    return;
+  }
+  try {
+    const client = octokit ?? await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_route_labels' });
+    const repository = requireRepositoryReference(`https://github.com/${subject.repository}`);
+    await client.rest.issues.addLabels({
+      owner: repository.owner,
+      repo: repository.repo,
+      issue_number: subject.number,
+      labels,
+      headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+    });
+  } catch (error) {
+    ctx.logger.warn('A route woke its agent but its labels could not be added.', {
+      companyId,
+      route: route.id,
+      repository: subject.repository,
+      number: subject.number,
+      labels,
+      error: getErrorMessage(error)
+    });
+  }
+}
+
 async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhookInput): Promise<void> {
   if (input.endpointKey !== GITHUB_WEBHOOK_ENDPOINT_KEY) {
     throw new Error(`Unknown webhook endpoint "${input.endpointKey}".`);
@@ -1777,6 +1815,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
             prompt: renderGitHubEventPrompt(route, subject),
             reason: `github:${subject.event}.${subject.action}`
           });
+          await addGitHubRouteLabels(ctx, company.companyId, route, subject);
           ctx.logger.info('GitHub event woke an agent.', {
             companyId: company.companyId,
             route: route.id,
@@ -1950,6 +1989,7 @@ async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date())
               rememberGitHubBacklogWake(state, route.id, itemKey);
               remaining -= 1;
               await ctx.state.set(scope, state);
+              await addGitHubRouteLabels(ctx, companyId, route, subject, octokit);
               ctx.logger.info('A GitHub backlog item woke an agent.', { companyId, route: route.id, agentId: route.agentId, item: itemKey, issueId });
             } catch (error) {
               await releaseGitHubWebhookWake(ctx, key);

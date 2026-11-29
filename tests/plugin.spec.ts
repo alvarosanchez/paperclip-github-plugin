@@ -3656,6 +3656,45 @@ test('A handoff label wakes the next agent when the App or a writer adds it, nev
   assert.match(invocations[0].prompt, /^Label added: status: validated by cliponaut\[bot\]$/m);
 });
 
+test('A route with addLabels labels the item it woke an agent for, once the wake succeeded', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness([
+    { id: 'triage-maintainer-issue', event: 'issues', agentId: 'agent-triage', authorTrust: 'maintainer', handoffLabels: ['type: bug'], addLabels: ['status: acknowledged'] }
+  ]);
+  const added: unknown[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/collaborators/maintainer/permission') {
+      return jsonResponse({ permission: 'write', role_name: 'write' });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/88/labels' && init?.method === 'POST') {
+      added.push(JSON.parse(String(init.body)));
+      return jsonResponse([]);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  const labeled = (association: string, labels: string[]) => ({
+    action: 'labeled',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'maintainer' },
+    label: { name: 'type: bug' },
+    issue: { number: 88, title: 'NPE', user: { login: 'author', type: 'User' }, author_association: association, labels: labels.map((name) => ({ name })) }
+  });
+  try {
+    await deliver('issues', labeled('MEMBER', ['type: bug']));
+    await deliver('issues', labeled('NONE', ['type: bug']));
+    await deliver('issues', labeled('MEMBER', ['type: bug', 'status: acknowledged']));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(invocations.length, 2, 'the external issue does not match the maintainer route');
+  assert.deepEqual(added, [{ labels: ['status: acknowledged'] }], 'a label the item already has is not added again');
+});
+
 test('An external author gets at most the route limit of wakes a day', async () => {
   const { invocations, deliver } = await createGitHubWebhookHarness([
     { id: 'external-triage', event: 'issues', agentId: 'agent-reviewer', authorTrust: 'external', maxWakesPerExternalAuthorPerDay: 2 }
