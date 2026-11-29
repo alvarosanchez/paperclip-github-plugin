@@ -95,13 +95,27 @@ function toTime(value: Date | string | null | undefined): number {
   return Number.isFinite(time) ? time : 0;
 }
 
-async function readIssueRuns(ctx: WakeIssueContext, issueId: string, companyId: string): Promise<{ active: boolean; last?: WakeIssueRun }> {
+/** Runs created this long before a recorded wake still belong to it: the wake is recorded after the call. */
+const RUN_CLOCK_SLACK_MS = 60 * 1000;
+
+function runTime(run: WakeIssueRun): number {
+  return toTime(run.finishedAt ?? run.startedAt ?? run.createdAt);
+}
+
+async function readIssueRuns(
+  ctx: WakeIssueContext,
+  issueId: string,
+  companyId: string,
+  since = 0
+): Promise<{ active: boolean; last?: WakeIssueRun; succeededSince: boolean }> {
   const { runs } = await ctx.issues.summaries.getOrchestration({ issueId, companyId });
   const own = runs.filter((run) => run.issueId === issueId);
-  const last = [...own].sort((left, right) =>
-    toTime(right.finishedAt ?? right.startedAt ?? right.createdAt) - toTime(left.finishedAt ?? left.startedAt ?? left.createdAt)
-  )[0];
-  return { active: own.some((run) => ACTIVE_RUN_STATUSES.has(run.status)), ...(last ? { last } : {}) };
+  const last = [...own].sort((left, right) => runTime(right) - runTime(left))[0];
+  return {
+    active: own.some((run) => ACTIVE_RUN_STATUSES.has(run.status)),
+    succeededSince: own.some((run) => run.status === 'succeeded' && toTime(run.createdAt) >= since - RUN_CLOCK_SLACK_MS),
+    ...(last ? { last } : {})
+  };
 }
 
 /** Groups every wake of one route for one pull request or issue. */
@@ -222,6 +236,8 @@ export interface GitHubWakeReconcileSummary {
  *
  * - the last run succeeded: the agent finished but left the issue open, so the sweep closes it, or
  *   leaves it alone when the agent blocked it on purpose;
+ * - a run since the last wake succeeded but a later one failed: Paperclip's own follow-up run for
+ *   the open issue failed after the work was done, so the sweep closes it, even when blocked;
  * - there is no run, or the last one failed, timed out or was cancelled: the sweep wakes the agent
  *   again, and blocks the issue after {@link GITHUB_WAKE_MAX_ATTEMPTS} wakes.
  *
@@ -274,7 +290,7 @@ async function reconcileWakeIssue(
     return;
   }
 
-  const runs = await readIssueRuns(ctx, issue.id, companyId);
+  const runs = await readIssueRuns(ctx, issue.id, companyId, lastWakeAt);
   if (runs.active) {
     return;
   }
@@ -284,6 +300,14 @@ async function reconcileWakeIssue(
       await ctx.issues.update(issue.id, { status: 'done' }, companyId);
       summary.closed += 1;
     }
+    return;
+  }
+
+  // The agent finished, then Paperclip's own follow-up run (continuation or recovery after the
+  // issue was left open) failed and may have blocked the issue. The work is done: close it.
+  if (!reopened && runs.succeededSince) {
+    await ctx.issues.update(issue.id, { status: 'done' }, companyId);
+    summary.closed += 1;
     return;
   }
 
