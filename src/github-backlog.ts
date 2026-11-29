@@ -29,6 +29,9 @@ export function buildGitHubBacklogQueries(route: GitHubEventRoute): string[] {
   const parts = route.event === 'issues'
     ? ['is:issue', 'is:open']
     : ['is:pr', 'is:open', ...(route.includeDrafts ? [] : ['draft:false'])];
+  if (route.skipPrivateRepositories) {
+    parts.push('is:public');
+  }
   if (route.handoffLabels.length > 0) {
     // A comma-separated label list matches any of them.
     parts.push(`label:${route.handoffLabels.map(quoteLabel).join(',')}`);

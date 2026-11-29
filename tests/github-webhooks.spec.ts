@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import test from 'node:test';
 
 import { verifyGitHubWebhookSignature } from '../src/github-webhook-signature.ts';
+import { buildGitHubBacklogQueries } from '../src/github-backlog.ts';
 import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
@@ -69,6 +70,7 @@ test('normalizeGitHubEventRoutes applies defaults and rejects invalid routes', (
     repositories: [],
     includeDrafts: false,
     includeBotAuthors: false,
+    skipPrivateRepositories: false,
     requiredLabels: [],
     excludedLabels: [],
     excludedAuthors: [],
@@ -320,6 +322,24 @@ test('ownPullRequestsOnly routes wake only for pull requests the App opened', ()
   assert.equal(explainGitHubRouteMismatch(commentRoute, comment({ login: 'contributor' }, 'maintainer'), context), 'not_own_pull_request');
 
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', ownPullRequestsOnly: true }]), /not issues/);
+});
+
+test('skipPrivateRepositories skips items in private repositories and searches the backlog with is:public', () => {
+  const [skip] = normalizeGitHubEventRoutes([{ id: 'r', event: 'issues', agentId: 'a', repositories: ['o/*'], skipPrivateRepositories: true, backlogPerDay: 1 }]);
+  const [keep] = normalizeGitHubEventRoutes([{ id: 'k', event: 'issues', agentId: 'a', repositories: ['o/*'] }]);
+  assert.equal(keep.skipPrivateRepositories, false);
+  const opened = (isPrivate?: boolean) => describeGitHubEvent('issues', {
+    action: 'opened',
+    repository: { full_name: 'o/r', ...(isPrivate === undefined ? {} : { private: isPrivate }) },
+    sender: { login: 'someone' },
+    issue: { number: 1, title: 't', user: { login: 'someone', type: 'User' }, author_association: 'MEMBER', labels: [] }
+  })!;
+  assert.equal(opened(true).repositoryPrivate, true);
+  assert.equal(explainGitHubRouteMismatch(skip, opened(true)), 'private_repository');
+  assert.equal(explainGitHubRouteMismatch(skip, opened(false)), undefined);
+  assert.equal(explainGitHubRouteMismatch(skip, opened()), undefined, 'unknown visibility is not skipped');
+  assert.equal(explainGitHubRouteMismatch(keep, opened(true)), undefined);
+  assert.deepEqual(buildGitHubBacklogQueries(skip), ['org:o is:issue is:open is:public']);
 });
 
 test('backlogPerDay is limited to issues and ci_completed routes and to 20 a day', () => {

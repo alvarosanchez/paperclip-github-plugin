@@ -401,7 +401,7 @@ function GitHubEventRoutesSection(props: {
         />
         <span>
           Events: {GITHUB_ROUTE_EVENTS.join(', ')}. Optional filters: actions, repositories, includeDrafts,
-          includeBotAuthors, requiredLabels, excludedLabels, excludedAuthors, requireMention (comments), authorTrust, handoffLabels, ownPullRequestsOnly, backlogPerDay,
+          includeBotAuthors, skipPrivateRepositories, requiredLabels, excludedLabels, excludedAuthors, requireMention (comments), authorTrust, handoffLabels, ownPullRequestsOnly, backlogPerDay,
           maxWakesPerExternalAuthorPerDay and instructions.
         </span>
         {routesError ? <p className="ghsync__hint ghsync__hint--error">{routesError}</p> : null}

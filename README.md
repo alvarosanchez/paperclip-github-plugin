@@ -80,6 +80,7 @@ In **GitHub App events**:
 | `actions` | GitHub actions that count. Defaults: `opened`, `reopened`, `ready_for_review`, `synchronize` for pull requests; `opened` for issues; `created` for comments; `submitted` for reviews. |
 | `repositories` | `owner/repo` or `owner/*`. Empty means every repository the App can see. |
 | `includeDrafts`, `includeBotAuthors` | Draft pull requests and bot-authored items are skipped unless set to `true`. |
+| `skipPrivateRepositories` | `true` skips items in private repositories (from the event's `repository.private`; the backlog searches with `is:public`), for agents that read repositories through anonymous public clones. Defaults to `false`. |
 | `requiredLabels`, `excludedLabels`, `excludedAuthors` | Case-insensitive filters. |
 | `requireMention` | Comment and review events wake only when the text mentions `@<app slug>`. Defaults to `true`. |
 | `authorTrust` | `maintainer` or `external` wakes only for issues and pull requests whose author is one. A maintainer is the repository owner, an organization member or a collaborator, from GitHub's `author_association`; everyone else is external. Defaults to `any`. Organization members who keep their membership private can show as external. |

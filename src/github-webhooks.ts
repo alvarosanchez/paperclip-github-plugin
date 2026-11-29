@@ -68,6 +68,11 @@ export interface GitHubEventRoute {
   repositories: string[];
   includeDrafts: boolean;
   includeBotAuthors: boolean;
+  /**
+   * Skip items in private repositories. Agents that read repositories through anonymous public
+   * clones (the review and triage scripts, the build sandbox) cannot work on them.
+   */
+  skipPrivateRepositories: boolean;
   requiredLabels: string[];
   excludedLabels: string[];
   excludedAuthors: string[];
@@ -243,6 +248,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       repositories,
       includeDrafts: record.includeDrafts === true,
       includeBotAuthors: record.includeBotAuthors === true,
+      skipPrivateRepositories: record.skipPrivateRepositories === true,
       requiredLabels: normalizeStringList(record.requiredLabels, true),
       excludedLabels: normalizeStringList(record.excludedLabels, true),
       excludedAuthors: normalizeStringList(record.excludedAuthors, true),
@@ -305,6 +311,8 @@ export interface GitHubEventSubject {
   authorAssociation?: string;
   authorIsBot: boolean;
   draft: boolean;
+  /** Whether the repository is private, when the event says so. */
+  repositoryPrivate?: boolean;
   labels: string[];
   headSha?: string;
   baseRef?: string;
@@ -362,6 +370,12 @@ function userIsBot(value: unknown): boolean {
  * and checks that CI really finished before routing them.
  */
 export function describeGitHubEvent(event: string, payload: unknown): GitHubEventSubject | undefined {
+  const subject = describeGitHubEventSubject(event, payload);
+  const isPrivate = asRecord(asRecord(payload).repository).private;
+  return subject && typeof isPrivate === 'boolean' ? { ...subject, repositoryPrivate: isPrivate } : subject;
+}
+
+function describeGitHubEventSubject(event: string, payload: unknown): GitHubEventSubject | undefined {
   const body = asRecord(payload);
   const action = asString(body.action) ?? '';
   const repository = asString(asRecord(body.repository).full_name)?.toLowerCase();
@@ -551,6 +565,7 @@ export function explainGitHubRouteMismatch(
   if (route.event !== subject.event) return 'event';
   if (!route.actions.includes(subject.action.toLowerCase())) return 'action';
   if (!matchesRepository(route.repositories, subject.repository)) return 'repository';
+  if (route.skipPrivateRepositories && subject.repositoryPrivate === true) return 'private_repository';
 
   const botLogin = context.appSlug ? `${context.appSlug}[bot]`.toLowerCase() : undefined;
   if (isGitHubHandoffRoute(route)) {
