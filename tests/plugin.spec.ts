@@ -4245,3 +4245,64 @@ test('create_pull_request and push_branch_files refuse branches outside agent/ b
     globalThis.fetch = originalFetch;
   }
 });
+
+test('run_in_sandbox resolves a branch, sends only validated input to the runner and waits for the result', async () => {
+  const harness = await createGitHubAgentToolHarness({
+    config: {
+      githubToken: TEST_GITHUB_TOKEN,
+      sandboxRunnerUrls: { 'company-1': 'http://172.17.0.1:8765/' },
+      sandboxRunnerTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'runner-token' } }
+    }
+  });
+  const originalFetch = globalThis.fetch;
+  const runnerCalls: { url: string; method: string; body?: unknown; auth?: string }[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (decodeURIComponent(url.pathname) === '/repos/paperclipai/example-repo/git/ref/heads/agent/issue-12') {
+      return jsonResponse({ object: { sha: 'a'.repeat(40) } });
+    }
+    if (url.host === '172.17.0.1:8765') {
+      const headers = new Headers(init?.headers);
+      runnerCalls.push({ url: url.pathname + url.search, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined, auth: headers.get('authorization') ?? undefined });
+      return url.pathname === '/runs'
+        ? jsonResponse({ runId: 'run-1', status: 'queued' }, 202)
+        : jsonResponse({ runId: 'run-1', status: 'failed', exitCode: 1, failedTests: [{ class: 'RecordSpec', name: 'compact', message: 'boom' }], logTail: '...' });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('run_in_sandbox', {
+      repository: 'paperclipai/example-repo',
+      ref: 'agent/issue-12',
+      tasks: [':serde:test'],
+      tests: ['*RecordSpec'],
+      waitSeconds: 60
+    }, { companyId: 'company-1', projectId: 'project-1' });
+
+    assert.ok(!result.error, String(result.error));
+    assert.match(String(result.content), /run-1 failed \(exit 1\)/);
+    assert.deepEqual(runnerCalls.map((call) => [call.method, call.url]), [['POST', '/runs'], ['GET', '/runs/run-1?wait=60']]);
+    assert.deepEqual(runnerCalls[0].body, { repository: 'paperclipai/example-repo', ref: 'a'.repeat(40), tasks: [':serde:test'], tests: ['*RecordSpec'] });
+    assert.match(String(runnerCalls[0].auth), /^Bearer \S+/);
+
+    for (const [params, error] of [
+      [{ tasks: ['test', '--init-script=x'] }, /tasks\[1\]/],
+      [{ tasks: ['test'], tests: ['-Dx'] }, /tests\[0\]/],
+      [{ tasks: [] }, /at least one/],
+      [{ tasks: ['test'], waitSeconds: 999 }, /waitSeconds/]
+    ] as const) {
+      const refused = await harness.executeTool('run_in_sandbox', { repository: 'paperclipai/example-repo', ref: 'a'.repeat(40), ...params }, { companyId: 'company-1', projectId: 'project-1' });
+      assert.match(String(refused.error), error);
+    }
+    assert.equal(runnerCalls.length, 2, 'refused input never reaches the runner');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('run_in_sandbox explains a missing runner configuration', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const result = await harness.executeTool('get_sandbox_run', { runId: 'run-1' }, { companyId: 'company-1', projectId: 'project-1' });
+  assert.match(String(result.error), /No build sandbox runner is configured/);
+});
