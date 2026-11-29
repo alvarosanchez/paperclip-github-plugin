@@ -8,6 +8,7 @@ import { Octokit } from '@octokit/rest';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
 import { getGitHubAgentToolDeclaration } from './github-agent-tools.ts';
 import { assertAgentBranch, pushAgentBranchFiles } from './github-branch-publish.ts';
+import { getSandboxRun, isFullCommitSha, normalizeSandboxRunInput, normalizeSandboxRunnerUrl, normalizeSandboxWait, startSandboxRun, type SandboxRunResult } from './sandbox-runner.ts';
 import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
@@ -166,6 +167,10 @@ interface GitHubSyncConfig {
   githubTokenRef?: string;
   githubToken?: string;
   githubTokensByCompanyId?: GitHubTokensByCompanyId;
+  /** Build sandbox runner URL per company. */
+  sandboxRunnerUrls?: Record<string, string>;
+  /** Secret holding the build sandbox runner's bearer token, per company. */
+  sandboxRunnerTokenRefs?: GitHubTokenRefs;
 }
 
 interface ResolvedGitHubTokenSource {
@@ -1939,8 +1944,16 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubAppPrivateKeyRefs = normalizeGitHubTokenRefs(record.githubAppPrivateKeyRefs);
   const githubWebhookSecretRefs = normalizeGitHubTokenRefs(record.githubWebhookSecretRefs);
   const githubEventRoutesByCompanyId = normalizeGitHubEventRoutesByCompanyId(record.githubEventRoutesByCompanyId);
+  const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
+  const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
+    ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
+      .map(([companyId, url]) => [normalizeCompanyId(companyId), normalizeSandboxRunnerUrl(url)] as const)
+      .filter((entry): entry is readonly [string, string] => Boolean(entry[0] && entry[1])))
+    : undefined;
 
   return {
+    ...(sandboxRunnerTokenRefs ? { sandboxRunnerTokenRefs } : {}),
+    ...(sandboxRunnerUrls && Object.keys(sandboxRunnerUrls).length > 0 ? { sandboxRunnerUrls } : {}),
     ...(githubAppsByCompanyId ? { githubAppsByCompanyId } : {}),
     ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
     ...(githubWebhookSecretRefs ? { githubWebhookSecretRefs } : {}),
@@ -5007,6 +5020,84 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
           }
         }
       );
+    })
+  );
+
+  async function resolveSandboxRunner(companyId: string): Promise<{ url: string; token: string }> {
+    const normalizedCompanyId = normalizeCompanyId(companyId);
+    const config = await getResolvedConfig(ctx, normalizedCompanyId);
+    const url = normalizedCompanyId ? config.sandboxRunnerUrls?.[normalizedCompanyId] : undefined;
+    const tokenRef = normalizedCompanyId ? normalizeSecretRef(config.sandboxRunnerTokenRefs?.[normalizedCompanyId]) : undefined;
+    if (!normalizedCompanyId || !url || !tokenRef) {
+      throw new Error('No build sandbox runner is configured for this company (sandboxRunnerUrls and sandboxRunnerTokenRefs).');
+    }
+    const token = (await resolvePluginSecret(ctx, tokenRef, {
+      companyId: normalizedCompanyId,
+      configPath: `sandboxRunnerTokenRefs.${normalizedCompanyId}`
+    })).trim();
+    if (!token) {
+      throw new Error('The build sandbox runner token secret is empty.');
+    }
+    return { url, token };
+  }
+
+  function sandboxRunToolResult(prefix: string, run: SandboxRunResult, data: Record<string, unknown> = {}): ToolResult {
+    const finished = !['queued', 'running'].includes(run.status);
+    return buildToolSuccessResult(
+      finished
+        ? `${prefix}Sandbox run ${run.runId} ${run.status}${typeof run.exitCode === 'number' ? ` (exit ${run.exitCode})` : ''}.`
+        : `${prefix}Sandbox run ${run.runId} is ${run.status}; call get_sandbox_run with this runId to keep waiting.`,
+      { ...data, run }
+    );
+  }
+
+  ctx.tools.register(
+    'run_in_sandbox',
+    getGitHubAgentToolDeclaration('run_in_sandbox'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const { tasks, tests } = normalizeSandboxRunInput(input);
+      const waitSeconds = normalizeSandboxWait(input.waitSeconds);
+      const ref = normalizeOptionalToolString(input.ref);
+      if (!ref) {
+        throw new Error('ref is required.');
+      }
+      const runner = await resolveSandboxRunner(runCtx.companyId);
+      let sha = ref.toLowerCase();
+      if (!isFullCommitSha(sha)) {
+        // Resolving through the App also proves the App can see the repository.
+        const octokit = await createAgentToolOctokit(runCtx, 'run_in_sandbox', repository);
+        const { data } = await octokit.rest.git.getRef({
+          owner: repository.owner,
+          repo: repository.repo,
+          ref: `heads/${ref.replace(/^refs\/heads\//, '')}`,
+          headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+        });
+        sha = data.object.sha;
+      }
+      const run = await startSandboxRun((url, init) => fetch(url, init), runner, {
+        repository: `${repository.owner}/${repository.repo}`.toLowerCase(),
+        ref: sha,
+        tasks,
+        tests
+      }, waitSeconds);
+      return sandboxRunToolResult('', run, { repository: repository.url, ref: sha, tasks, tests });
+    })
+  );
+
+  ctx.tools.register(
+    'get_sandbox_run',
+    getGitHubAgentToolDeclaration('get_sandbox_run'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const runId = normalizeOptionalToolString(input.runId);
+      if (!runId) {
+        throw new Error('runId is required.');
+      }
+      const runner = await resolveSandboxRunner(runCtx.companyId);
+      const run = await getSandboxRun((url, init) => fetch(url, init), runner, runId, normalizeSandboxWait(input.waitSeconds));
+      return sandboxRunToolResult('', run);
     })
   );
 

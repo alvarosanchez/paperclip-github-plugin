@@ -49,6 +49,7 @@ Saving one company's settings MUST NOT change another company's.
 - `submit_pull_request_review` MUST refuse `APPROVE`.
 - `create_check_run` and `update_check_run` need App authentication and MUST explain that when called with a token.
 - `push_branch_files` and `create_pull_request` MUST refuse any branch outside `agent/`, and `push_branch_files` MUST refuse paths outside the repository, under `.git`, `.github/workflows/` or `.github/actions/`, or through a symbolic link or submodule, and MUST never force a branch.
+- `run_in_sandbox` MUST send the runner only the repository, a full commit SHA, task names and `--tests` filters, each matching a plain-name pattern and none starting with `-`, and MUST authenticate with the company's runner token secret. The runner contract: `POST /runs` with `{repository, ref, tasks, tests}` returns `{runId}`; `GET /runs/<id>?wait=<seconds>` returns `{runId, status, exitCode, durationSec, failedTests, logTail}`, status being `queued`, `running`, `passed`, `failed`, `error` or `timeout`; both take `Authorization: Bearer <token>`.
 - Memory notes MUST be scoped to the company and never visible to another company.
 
 ## Packaging and release

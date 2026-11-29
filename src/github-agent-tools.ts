@@ -883,6 +883,37 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         labels: { type: 'array', items: { type: 'string' }, description: 'Labels to add once it is open.' }
       }
     }
+  },
+  {
+    name: 'run_in_sandbox',
+    displayName: 'Run In Build Sandbox',
+    description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to an agent/* branch first; the sandbox runs what is on GitHub.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'ref', 'tasks'],
+      properties: {
+        repository: repositoryProperty,
+        ref: { type: 'string', description: 'A full commit SHA, or a branch name the plugin resolves to its head commit.' },
+        tasks: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' }, description: 'Gradle tasks, such as test or :micronaut-serde-jackson:test.' },
+        tests: { type: 'array', maxItems: 8, items: { type: 'string' }, description: 'Optional --tests filters, such as io.micronaut.serde.RecordSpec or *RecordSpec.' },
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 240, description: 'How long to wait for the result. Defaults to 240. Use get_sandbox_run to keep waiting.' }
+      }
+    }
+  },
+  {
+    name: 'get_sandbox_run',
+    displayName: 'Get Build Sandbox Run',
+    description: 'Read a build sandbox run started with run_in_sandbox, waiting up to waitSeconds for it to finish.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['runId'],
+      properties: {
+        runId: { type: 'string' },
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 240, description: 'Defaults to 240.' }
+      }
+    }
   }
 ];
 
