@@ -42,6 +42,15 @@ import {
 import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
+  GITHUB_BACKLOG_ACTION,
+  GITHUB_BACKLOG_JOB_KEY,
+  buildGitHubBacklogQueries,
+  explainGitHubBacklogMismatch,
+  isGitHubBacklogRouteWithoutScope,
+  readGitHubBacklogState,
+  rememberGitHubBacklogWake
+} from './github-backlog.ts';
+import {
   describeGitHubApp,
   GitHubInstallationTokenCache,
   normalizeGitHubAppId,
@@ -1554,6 +1563,37 @@ async function resolveVerifiedGitHubWebhookCompanies(
   return { companies, candidates: candidates.length };
 }
 
+/** Every latest check run on a commit, as the CI-finished logic needs them. */
+async function readGitHubCheckRunSummaries(
+  octokit: Octokit,
+  repository: ParsedRepositoryReference,
+  headSha: string
+): Promise<GitHubCheckRunSummary[]> {
+  const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
+  const checkRuns: Awaited<ReturnType<typeof octokit.rest.checks.listForRef>>['data']['check_runs'] = [];
+  for (let page = 1; page <= GITHUB_WEBHOOK_CHECK_RUN_PAGE_LIMIT; page += 1) {
+    const { data } = await octokit.rest.checks.listForRef({
+      owner: repository.owner,
+      repo: repository.repo,
+      ref: headSha,
+      filter: 'latest',
+      per_page: 100,
+      page,
+      headers
+    });
+    checkRuns.push(...data.check_runs);
+    if (checkRuns.length >= data.total_count || data.check_runs.length < 100) {
+      break;
+    }
+  }
+  return checkRuns.map((run) => ({
+    name: run.name,
+    status: run.status,
+    conclusion: run.conclusion,
+    appSlug: run.app?.slug ?? undefined
+  }));
+}
+
 async function resolveGitHubCiSubjects(
   ctx: PluginSetupContext,
   company: GitHubWebhookCompany,
@@ -1570,28 +1610,7 @@ async function resolveGitHubCiSubjects(
     repositoryUrl: repository.url
   });
   const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
-  const checkRuns: Awaited<ReturnType<typeof octokit.rest.checks.listForRef>>['data']['check_runs'] = [];
-  for (let page = 1; page <= GITHUB_WEBHOOK_CHECK_RUN_PAGE_LIMIT; page += 1) {
-    const { data } = await octokit.rest.checks.listForRef({
-      owner: repository.owner,
-      repo: repository.repo,
-      ref: ci.headSha,
-      filter: 'latest',
-      per_page: 100,
-      page,
-      headers
-    });
-    checkRuns.push(...data.check_runs);
-    if (checkRuns.length >= data.total_count || data.check_runs.length < 100) {
-      break;
-    }
-  }
-  const summaries: GitHubCheckRunSummary[] = checkRuns.map((run) => ({
-    name: run.name,
-    status: run.status,
-    conclusion: run.conclusion,
-    appSlug: run.app?.slug ?? undefined
-  }));
+  const summaries = await readGitHubCheckRunSummaries(octokit, repository, ci.headSha);
   if (!isGitHubCiFinished(summaries, company.appSlug)) {
     return [];
   }
@@ -1797,6 +1816,138 @@ async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
         error: getErrorMessage(error)
       });
     }
+  }
+}
+
+const GITHUB_BACKLOG_STATE_KEY = 'paperclip-github-plugin-backlog';
+const GITHUB_BACKLOG_SEARCH_PAGE_SIZE = 50;
+
+/** The backlog item as a route subject, or undefined when it is not ready (CI still running). */
+async function describeGitHubBacklogItem(
+  octokit: Octokit,
+  route: GitHubEventRoute,
+  repositoryName: string,
+  item: Record<string, unknown>,
+  appSlug: string | undefined
+): Promise<GitHubEventSubject | undefined> {
+  if (route.event === 'issues') {
+    return describeGitHubEvent('issues', { action: GITHUB_BACKLOG_ACTION, repository: { full_name: repositoryName }, issue: item });
+  }
+  const repository = requireRepositoryReference(`https://github.com/${repositoryName}`);
+  const number = typeof item.number === 'number' ? item.number : 0;
+  const { data: pullRequest } = await octokit.rest.pulls.get({
+    owner: repository.owner,
+    repo: repository.repo,
+    pull_number: number,
+    headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+  });
+  if (pullRequest.state !== 'open') {
+    return undefined;
+  }
+  const summaries = await readGitHubCheckRunSummaries(octokit, repository, pullRequest.head.sha);
+  if (!isGitHubCiFinished(summaries, appSlug)) {
+    return undefined;
+  }
+  const subject = describeGitHubEvent('pull_request', { action: 'completed', repository: { full_name: repositoryName }, pull_request: pullRequest });
+  return subject
+    ? { ...subject, event: 'ci_completed', ci: { conclusion: summarizeGitHubCiConclusion(summaries, appSlug), source: GITHUB_BACKLOG_ACTION } }
+    : undefined;
+}
+
+/**
+ * Wakes routes with `backlogPerDay` for open items that predate them, newest first, each item once
+ * and at most that many a UTC day per route. Runs hourly so a day's quota fills even when an item
+ * is not ready yet.
+ */
+async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date()): Promise<void> {
+  const day = now.toISOString().slice(0, 10);
+  for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
+    const config = await getResolvedConfig(ctx, companyId);
+    const routes = (config.githubEventRoutesByCompanyId?.[companyId] ?? []).filter((route) => route.backlogPerDay);
+    if (routes.length === 0) {
+      continue;
+    }
+    const appSlug = config.githubAppsByCompanyId?.[companyId]?.slug;
+    const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_BACKLOG_STATE_KEY };
+    const state = readGitHubBacklogState(await ctx.state.get(scope), day);
+    let octokit: Octokit;
+    try {
+      octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_backlog' });
+    } catch (error) {
+      ctx.logger.warn('The GitHub backlog could not get GitHub access.', { companyId, error: getErrorMessage(error) });
+      continue;
+    }
+
+    for (const route of routes) {
+      if (isGitHubBacklogRouteWithoutScope(route)) {
+        ctx.logger.warn('A route with backlogPerDay needs repositories; its backlog is skipped.', { companyId, route: route.id });
+        continue;
+      }
+      let remaining = (route.backlogPerDay ?? 0) - (state.counts[route.id] ?? 0);
+      for (const query of buildGitHubBacklogQueries(route)) {
+        if (remaining <= 0) {
+          break;
+        }
+        let items: Record<string, unknown>[];
+        try {
+          const { data } = await octokit.rest.search.issuesAndPullRequests({
+            q: query,
+            sort: 'created',
+            order: 'desc',
+            per_page: GITHUB_BACKLOG_SEARCH_PAGE_SIZE,
+            headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+          });
+          items = data.items as unknown as Record<string, unknown>[];
+        } catch (error) {
+          ctx.logger.warn('The GitHub backlog search failed.', { companyId, route: route.id, query, error: getErrorMessage(error) });
+          continue;
+        }
+        for (const item of items) {
+          if (remaining <= 0) {
+            break;
+          }
+          const repositoryName = String(item.repository_url ?? '').replace(/^https:\/\/api\.github\.com\/repos\//, '').toLowerCase();
+          const itemKey = `${repositoryName}#${String(item.number)}`;
+          if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+$/.test(itemKey) || state.woken[route.id]?.includes(itemKey)) {
+            continue;
+          }
+          let subject: GitHubEventSubject | undefined;
+          try {
+            subject = await describeGitHubBacklogItem(octokit, route, repositoryName, item, appSlug);
+          } catch (error) {
+            ctx.logger.warn('A GitHub backlog item could not be read.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
+            continue;
+          }
+          if (!subject || explainGitHubBacklogMismatch(route, subject, appSlug)) {
+            continue;
+          }
+          // CI wakes share the webhook's per-commit key, so a commit is never reviewed twice.
+          const key = `${companyId}|${route.event === 'ci_completed' ? getGitHubWakeDedupeKey(route, subject, GITHUB_BACKLOG_ACTION) : `backlog|${route.id}|${itemKey}`}`;
+          if (!await claimGitHubWebhookWake(ctx, key)) {
+            rememberGitHubBacklogWake(state, route.id, itemKey);
+            state.counts[route.id] -= 1;
+            continue;
+          }
+          try {
+            const { issueId } = await wakeGitHubAgentThroughIssue(ctx, {
+              companyId,
+              route,
+              subject,
+              prompt: renderGitHubEventPrompt(route, subject),
+              reason: `github:${subject.event}.${GITHUB_BACKLOG_ACTION}`
+            });
+            rememberGitHubBacklogWake(state, route.id, itemKey);
+            remaining -= 1;
+            await ctx.state.set(scope, state);
+            ctx.logger.info('A GitHub backlog item woke an agent.', { companyId, route: route.id, agentId: route.agentId, item: itemKey, issueId });
+          } catch (error) {
+            await releaseGitHubWebhookWake(ctx, key);
+            ctx.logger.warn('A GitHub backlog item matched a route but the agent could not be woken.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
+          }
+        }
+      }
+    }
+    await ctx.state.set(scope, state);
   }
 }
 
@@ -6023,6 +6174,7 @@ const plugin = definePlugin({
 
     registerGitHubAgentTools(ctx);
     ctx.jobs.register(GITHUB_WAKE_RECONCILE_JOB_KEY, () => reconcileGitHubWakes(ctx));
+    ctx.jobs.register(GITHUB_BACKLOG_JOB_KEY, () => runGitHubBacklog(ctx));
   },
   async onShutdown() {
     pluginRuntimeContext = null;
