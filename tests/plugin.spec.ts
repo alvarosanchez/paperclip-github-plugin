@@ -4271,12 +4271,12 @@ test('run_in_sandbox resolves a branch, sends only validated input to the runner
       ref: 'agent/issue-12',
       tasks: [':serde:test'],
       tests: ['*RecordSpec'],
-      waitSeconds: 60
+      waitSeconds: 20
     }, { companyId: 'company-1', projectId: 'project-1' });
 
     assert.ok(!result.error, String(result.error));
     assert.match(String(result.content), /run-1 failed \(exit 1\)/);
-    assert.deepEqual(runnerCalls.map((call) => [call.method, call.url]), [['POST', '/runs'], ['GET', '/runs/run-1?wait=60']]);
+    assert.deepEqual(runnerCalls.map((call) => [call.method, call.url]), [['POST', '/runs'], ['GET', '/runs/run-1?wait=20']]);
     assert.deepEqual(runnerCalls[0].body, { repository: 'paperclipai/example-repo', ref: 'a'.repeat(40), tasks: [':serde:test'], tests: ['*RecordSpec'] });
     assert.match(String(runnerCalls[0].auth), /^Bearer \S+/);
 

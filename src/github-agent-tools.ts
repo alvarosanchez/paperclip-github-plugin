@@ -898,7 +898,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         ref: { type: 'string', description: 'A full commit SHA, or a branch name the plugin resolves to its head commit.' },
         tasks: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' }, description: 'Gradle tasks, such as test or :micronaut-serde-jackson:test.' },
         tests: { type: 'array', maxItems: 8, items: { type: 'string' }, description: 'Optional --tests filters, such as io.micronaut.serde.RecordSpec or *RecordSpec.' },
-        waitSeconds: { type: 'integer', minimum: 0, maximum: 240, description: 'How long to wait for the result. Defaults to 240. Use get_sandbox_run to keep waiting.' }
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 20, description: 'How long to wait for the result, at most 20 seconds (a tool call ends after 30). Defaults to 20. Builds take minutes: keep calling get_sandbox_run until the status is no longer queued or running.' }
       }
     }
   },
@@ -927,7 +927,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       required: ['runId'],
       properties: {
         runId: { type: 'string' },
-        waitSeconds: { type: 'integer', minimum: 0, maximum: 240, description: 'Defaults to 240.' }
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 20, description: 'At most 20 seconds; defaults to 20. Call again while the status is queued or running.' }
       }
     }
   }
