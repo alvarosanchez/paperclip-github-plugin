@@ -1,3 +1,4 @@
+import { GITHUB_BACKLOG_MAX_RETRIES } from './github-backlog.ts';
 import type { PluginToolDeclaration } from '@paperclipai/plugin-sdk';
 
 const repositoryProperty = {
@@ -898,6 +899,21 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         tasks: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' }, description: 'Gradle tasks, such as test or :micronaut-serde-jackson:test.' },
         tests: { type: 'array', maxItems: 8, items: { type: 'string' }, description: 'Optional --tests filters, such as io.micronaut.serde.RecordSpec or *RecordSpec.' },
         waitSeconds: { type: 'integer', minimum: 0, maximum: 240, description: 'How long to wait for the result. Defaults to 240. Use get_sandbox_run to keep waiting.' }
+      }
+    }
+  },
+  {
+    name: 'retry_later',
+    displayName: 'Retry Later',
+    description: `Hand an issue back to your backlog when an infrastructure failure, not the issue, stopped your work: the build sandbox errored, timed out or could not download dependencies, or GitHub or the runner was unreachable. A later hourly backlog run wakes you on it again, at most ${GITHUB_BACKLOG_MAX_RETRIES} times per issue; then the answer says no retries are left and the issue goes to a maintainer. Write nothing on GitHub about the failure while retries remain.`,
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository', 'issueNumber', 'reason'],
+      properties: {
+        repository: repositoryProperty,
+        issueNumber: { type: 'integer', minimum: 1 },
+        reason: { type: 'string', minLength: 1, maxLength: 500, description: 'What failed, for the plugin log, such as "sandbox run abc errored: PKIX path building failed downloading Gradle".' }
       }
     }
   },

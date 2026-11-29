@@ -4351,6 +4351,68 @@ test('the backlog job wakes a handoff route for open labelled issues, newest fir
   }
 });
 
+test('retry_later hands an issue back to the backlog after an infrastructure failure, at most three times', async () => {
+  const { harness, invocations } = await createGitHubWebhookHarness([
+    {
+      id: 'triage-backlog',
+      event: 'issues',
+      agentId: 'agent-triage',
+      repositories: ['paperclipai/example-repo'],
+      handoffLabels: ['status: acknowledged'],
+      backlogPerDay: 20
+    }
+  ]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/search/issues') {
+      return jsonResponse({ total_count: 1, items: [{
+        number: 9,
+        title: 'Bug 9',
+        html_url: 'https://github.com/paperclipai/example-repo/issues/9',
+        repository_url: 'https://api.github.com/repos/paperclipai/example-repo',
+        user: { login: 'reporter', type: 'User' },
+        author_association: 'NONE',
+        labels: [{ name: 'status: acknowledged' }]
+      }] });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+  const retry = () => harness.executeTool('retry_later', {
+    repository: 'paperclipai/example-repo',
+    issueNumber: 9,
+    reason: 'sandbox run abc errored: PKIX path building failed'
+  }, { companyId: 'company-1', projectId: '', agentId: 'agent-triage', runId: 'run-1' });
+
+  try {
+    await harness.runJob('wakes.backlog');
+    await harness.runJob('wakes.backlog');
+    assert.equal(invocations.length, 1, 'each issue is woken once');
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const result = await retry();
+      assert.ok(!result.error, String(result.error));
+      assert.match(String(result.content), new RegExp(`retry ${attempt} of 3`));
+      await harness.runJob('wakes.backlog');
+      assert.equal(invocations.length, 1 + attempt, `retry ${attempt} wakes the agent again`);
+    }
+
+    const exhausted = await retry();
+    assert.match(String(exhausted.content), /No retries left/);
+    await harness.runJob('wakes.backlog');
+    assert.equal(invocations.length, 4, 'no fourth retry');
+
+    const otherAgent = await harness.executeTool('retry_later', { repository: 'paperclipai/example-repo', issueNumber: 9, reason: 'x' },
+      { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-2' });
+    assert.match(String(otherAgent.error), /None of your routes has a backlog/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('the backlog job wakes a ci_completed route only for pull requests whose CI finished', async () => {
   const { harness, invocations } = await createGitHubWebhookHarness();
   const config = await harness.ctx.config.get('company-1') as Record<string, unknown>;
