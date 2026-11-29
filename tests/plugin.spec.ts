@@ -3514,7 +3514,7 @@ test('mergePluginConfig sets and removes GitHub App credentials per company', ()
 });
 
 
-async function createGitHubWebhookHarness() {
+async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unknown>> = []) {
   const { generateKeyPairSync, createHmac } = await import('node:crypto');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -3528,7 +3528,8 @@ async function createGitHubWebhookHarness() {
       githubEventRoutesByCompanyId: {
         'company-1': [
           { id: 'review', event: 'ci_completed', agentId: 'agent-reviewer', excludedLabels: ['risk-tier: T0'], instructions: 'Run the AI first pass.' },
-          { id: 'triage', event: 'issues', agentId: 'agent-triage' }
+          { id: 'triage', event: 'issues', agentId: 'agent-triage' },
+          ...extraRoutes
         ]
       }
     }
@@ -3614,6 +3615,72 @@ test('GitHub App webhooks wake the routed agent once per delivery and reject bad
   assert.match(invocations[0].prompt, /^GitHub event: issues\.opened\nRepository: paperclipai\/example-repo\nIssue: #88 /);
 });
 
+
+test('A handoff label wakes the next agent when the App or a writer adds it, never the reporter', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness([
+    { id: 'fix', event: 'issues', agentId: 'agent-reviewer', handoffLabels: ['status: validated'] }
+  ]);
+  const permissions: Record<string, string> = { maintainer: 'write', reporter: 'read' };
+  const permissionLookups: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    const permission = /^\/repos\/paperclipai\/example-repo\/collaborators\/([^/]+)\/permission$/.exec(url.pathname);
+    if (permission) {
+      permissionLookups.push(permission[1]);
+      return jsonResponse({ permission: permissions[permission[1]] ?? 'none', role_name: permissions[permission[1]] ?? 'none' });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  const labeled = (sender: string, label = 'status: validated') => ({
+    action: 'labeled',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: sender },
+    label: { name: label },
+    issue: { number: 88, title: 'NPE', user: { login: 'reporter', type: 'User' }, author_association: 'NONE', labels: [{ name: label }] }
+  });
+  try {
+    await deliver('issues', labeled('cliponaut[bot]'));
+    await deliver('issues', labeled('maintainer'));
+    await deliver('issues', labeled('reporter'));
+    await deliver('issues', labeled('github-actions[bot]'));
+    await deliver('issues', labeled('reporter', 'type: bug'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(invocations.map((wake) => wake.reason), [
+    'github:issues.labeled',
+    'github:issues.labeled',
+    'github:issues.labeled'
+  ], 'the App, a writer and a repository workflow hand work on; the reporter cannot');
+  assert.deepEqual(permissionLookups, ['maintainer', 'reporter'], 'only label events of other senders are looked up');
+  assert.match(invocations[0].prompt, /^Label added: status: validated by cliponaut\[bot\]$/m);
+});
+
+test('An external author gets at most the route limit of wakes a day', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness([
+    { id: 'external-triage', event: 'issues', agentId: 'agent-reviewer', authorTrust: 'external', maxWakesPerExternalAuthorPerDay: 2 }
+  ]);
+  const opened = (number: number, login: string, association: string) => ({
+    action: 'opened',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login },
+    issue: { number, title: `Issue ${number}`, user: { login, type: 'User' }, author_association: association, labels: [] }
+  });
+  for (const number of [1, 2, 3]) {
+    await deliver('issues', opened(number, 'spammer', 'NONE'));
+  }
+  await deliver('issues', opened(4, 'other', 'FIRST_TIME_CONTRIBUTOR'));
+  await deliver('issues', opened(5, 'graemerocher', 'MEMBER'));
+
+  const external = invocations.filter((wake) => wake.agentId === 'agent-reviewer');
+  assert.equal(external.length, 3, 'two for spammer, one for another external author, none for a maintainer');
+  assert.equal(invocations.filter((wake) => wake.agentId === 'agent-triage').length, 5, 'routes without a limit are not limited');
+});
 
 test('GitHub CI webhooks wake the reviewer once when every other check on the PR head has finished', async () => {
   const { invocations, deliver } = await createGitHubWebhookHarness();

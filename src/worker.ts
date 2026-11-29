@@ -10,6 +10,8 @@ import { getGitHubAgentToolDeclaration } from './github-agent-tools.ts';
 import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
+  getGitHubTrustLevel,
+  isGitHubHandoffRoute,
   getGitHubWakeDedupeKey,
   GITHUB_WEBHOOK_ENDPOINT_KEY,
   isGitHubCiFinished,
@@ -1387,6 +1389,79 @@ async function claimGitHubWebhookWake(ctx: PluginSetupContext, key: string): Pro
   return true;
 }
 
+/** The workflow token: only workflows of the repository itself can write with it. */
+const GITHUB_ACTIONS_BOT_LOGIN = 'github-actions[bot]';
+const GITHUB_WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
+
+/**
+ * Whether the sender of a label event may hand work to an agent: a person with write access, or
+ * a workflow of the repository. Any lookup failure counts as no.
+ */
+async function canGitHubSenderWrite(
+  ctx: PluginSetupContext,
+  companyId: string,
+  repositoryName: string,
+  login: string | undefined
+): Promise<boolean> {
+  if (!login) {
+    return false;
+  }
+  if (login.toLowerCase() === GITHUB_ACTIONS_BOT_LOGIN) {
+    return true;
+  }
+  try {
+    const repository = requireRepositoryReference(`https://github.com/${repositoryName}`);
+    const octokit = await createGitHubToolOctokit(ctx, companyId, {
+      toolName: 'github_webhook',
+      repositoryUrl: repository.url
+    });
+    const { data } = await octokit.rest.repos.getCollaboratorPermissionLevel({
+      owner: repository.owner,
+      repo: repository.repo,
+      username: login,
+      headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+    });
+    return [data.permission, (data as { role_name?: string }).role_name]
+      .some((value) => GITHUB_WRITE_PERMISSIONS.has(String(value ?? '').toLowerCase()));
+  } catch (error) {
+    ctx.logger.warn('A GitHub label sender\'s permission could not be read; the handoff is skipped.', {
+      companyId,
+      repository: repositoryName,
+      sender: login,
+      error: getErrorMessage(error)
+    });
+    return false;
+  }
+}
+
+const GITHUB_AUTHOR_WAKES_STATE_KEY = 'paperclip-github-plugin-external-author-wakes';
+
+/**
+ * Counts a wake against an external author's daily allowance for one route, and reports whether
+ * it fits. Counts live in company state by UTC day, so one account cannot flood an agent.
+ */
+async function takeGitHubExternalAuthorWake(
+  ctx: PluginSetupContext,
+  companyId: string,
+  routeId: string,
+  author: string,
+  limit: number,
+  now: Date = new Date()
+): Promise<boolean> {
+  const day = now.toISOString().slice(0, 10);
+  const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_AUTHOR_WAKES_STATE_KEY };
+  const saved = await ctx.state.get(scope);
+  const counts = isPlainRecord(saved) && saved.day === day && isPlainRecord(saved.counts) ? { ...saved.counts } : {};
+  const key = `${routeId}|${author.toLowerCase()}`;
+  const used = typeof counts[key] === 'number' ? counts[key] as number : 0;
+  if (used >= limit) {
+    return false;
+  }
+  counts[key] = used + 1;
+  await ctx.state.set(scope, { day, counts });
+  return true;
+}
+
 async function releaseGitHubWebhookWake(ctx: PluginSetupContext, key: string): Promise<void> {
   recentGitHubWebhookWakeKeys.delete(key);
   try {
@@ -1628,9 +1703,38 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
     }
 
     for (const subject of subjects) {
-      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug })) {
+      // Only a handoff label added by someone other than the App needs the sender's permission.
+      const needsSenderCheck = subject.action === 'labeled'
+        && Boolean(subject.label)
+        && subject.senderLogin?.toLowerCase() !== (company.appSlug ? `${company.appSlug}[bot]`.toLowerCase() : undefined)
+        && routes.some((route) => isGitHubHandoffRoute(route) && route.handoffLabels.includes(subject.label!.toLowerCase()));
+      const senderCanWrite = needsSenderCheck
+        ? await canGitHubSenderWrite(ctx, company.companyId, subject.repository, subject.senderLogin)
+        : undefined;
+
+      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug, senderCanWrite })) {
         const key = `${company.companyId}|${getGitHubWakeDedupeKey(route, subject, headers.deliveryId || input.requestId)}`;
         if (!await claimGitHubWebhookWake(ctx, key)) {
+          continue;
+        }
+        // The person whose text starts the wake: the commenter on comment events, else the author.
+        const actor = subject.comment ? subject.comment.authorLogin : subject.authorLogin;
+        const actorAssociation = subject.comment ? subject.comment.authorAssociation : subject.authorAssociation;
+        // A handoff is started by the App or a person with write access, so it is never limited.
+        if (
+          route.maxWakesPerExternalAuthorPerDay
+          && !isGitHubHandoffRoute(route)
+          && actor
+          && getGitHubTrustLevel(actorAssociation) === 'external'
+          && !await takeGitHubExternalAuthorWake(ctx, company.companyId, route.id, actor, route.maxWakesPerExternalAuthorPerDay)
+        ) {
+          ctx.logger.info('An external author reached the daily wake limit of a route; the event is skipped.', {
+            companyId: company.companyId,
+            route: route.id,
+            repository: subject.repository,
+            number: subject.number,
+            author: actor
+          });
           continue;
         }
         try {

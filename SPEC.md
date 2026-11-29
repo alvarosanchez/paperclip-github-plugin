@@ -35,8 +35,11 @@ Saving one company's settings MUST NOT change another company's.
 - A new CI wake for a pull request MUST cancel that route's wake issues for the same pull request that are `todo` with no run.
 - The `wakes.reconcile` job MUST run every 5 minutes. For an open wake issue with no queued or running run, 10 minutes after its last wake doubled per attempt, it MUST close the issue when the last run succeeded (unless the agent blocked it) or when any run of the issue succeeded and a later run failed, counting only runs since a person reopened it after the job blocked it, MUST wake the agent again when there was no run or the run failed, and MUST block the issue after 3 wakes. It MUST NOT wake an agent again after a successful run.
 - `ci_completed` MUST fire only when every check run on the pull request head has finished, not counting the App's own checks.
-- The App's own activity MUST NOT wake an agent. Comment routes require an App mention unless `requireMention` is `false`.
-- The wake prompt MUST mark GitHub text as untrusted.
+- The App's own activity MUST NOT wake an agent, except an App-added label on a route that lists it in `handoffLabels`. Comment routes require an App mention unless `requireMention` is `false`.
+- A handoff label added by anyone but the App MUST wake a route only when the sender has write access to the repository, or is `github-actions[bot]`; a failed permission lookup MUST count as no access.
+- Trust MUST come from GitHub's `author_association` in code: `owner`, `member` and `collaborator` are maintainers, anything else or nothing is external. `authorTrust` filters on the issue or pull request author.
+- `maxWakesPerExternalAuthorPerDay` MUST count wakes per route and external author by UTC day in company state, and MUST NOT apply to handoff routes.
+- The wake prompt MUST mark GitHub text as untrusted and MUST state the author's trust level, and the commenter's on comment events.
 
 ## Agent tools
 
