@@ -6,8 +6,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Octokit } from '@octokit/rest';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
-import { getGitHubAgentToolDeclaration } from './github-agent-tools.ts';
-import { assertAgentBranch, pushAgentBranchFiles } from './github-branch-publish.ts';
+import { getGitHubAgentToolDeclaration, GITHUB_AGENT_BRANCH_PREFIX } from './github-agent-tools.ts';
+import { assertAgentBranch, getAgentBranchPrefix, pushAgentBranchFiles } from './github-branch-publish.ts';
 import { getSandboxRun, isFullCommitSha, normalizeSandboxRunInput, normalizeSandboxRunnerUrl, normalizeSandboxWait, startSandboxRun, type SandboxRunResult } from './sandbox-runner.ts';
 import {
   describeGitHubCiCompletion,
@@ -5094,7 +5094,8 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         baseBranch: normalizeOptionalToolString(input.baseBranch),
         expectedHeadSha: normalizeOptionalToolString(input.expectedHeadSha),
         message: typeof input.message === 'string' ? input.message : '',
-        files: input.files as never
+        files: input.files as never,
+        branchPrefix: await resolveAgentBranchPrefix(runCtx.companyId)
       });
       return buildToolSuccessResult(
         `${result.created ? 'Created' : 'Updated'} ${result.branch} in ${formatRepositoryLabel(repository)} at ${result.commitSha} (${result.files} file${result.files === 1 ? '' : 's'}).`,
@@ -5109,7 +5110,8 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
     async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'delete_agent_branch', params, runCtx, async () => {
       const input = getToolInputRecord(params);
       const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
-      const branch = assertAgentBranch(typeof input.branch === 'string' ? input.branch : '', 'branch');
+      // Branches from before the App prefix (agent/) can still be cleaned up.
+      const branch = assertAgentBranch(typeof input.branch === 'string' ? input.branch : '', 'branch', [await resolveAgentBranchPrefix(runCtx.companyId), GITHUB_AGENT_BRANCH_PREFIX]);
       const octokit = await createAgentToolOctokit(runCtx, 'delete_agent_branch', repository);
       const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
       const { data: openPullRequests } = await octokit.rest.pulls.list({
@@ -5148,7 +5150,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
     async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'create_pull_request', params, runCtx, async () => {
       const input = getToolInputRecord(params);
       const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
-      const head = assertAgentBranch(typeof input.head === 'string' ? input.head : '', 'head');
+      const head = assertAgentBranch(typeof input.head === 'string' ? input.head : '', 'head', [await resolveAgentBranchPrefix(runCtx.companyId)]);
       const base = normalizeOptionalToolString(input.base);
       const title = normalizeOptionalToolString(input.title);
       if (!base || !title) {
@@ -5202,6 +5204,13 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       );
     })
   );
+
+  /** `<app slug>/` for a company with a GitHub App, else `agent/`. */
+  async function resolveAgentBranchPrefix(companyId: string): Promise<string> {
+    const normalizedCompanyId = normalizeCompanyId(companyId);
+    const config = await getResolvedConfig(ctx, normalizedCompanyId);
+    return getAgentBranchPrefix(normalizedCompanyId ? config.githubAppsByCompanyId?.[normalizedCompanyId]?.slug : undefined);
+  }
 
   async function resolveSandboxRunner(companyId: string): Promise<{ url: string; token: string }> {
     const normalizedCompanyId = normalizeCompanyId(companyId);

@@ -28,6 +28,8 @@ export interface PushAgentBranchInput {
   expectedHeadSha?: string;
   message: string;
   files: AgentBranchFile[];
+  /** Branch prefix the agent may push to, such as `cliponaut/`; defaults to `agent/`. */
+  branchPrefix?: string;
 }
 
 export interface PushAgentBranchResult {
@@ -38,17 +40,24 @@ export interface PushAgentBranchResult {
   files: number;
 }
 
-export function assertAgentBranch(branch: string, field = 'branch'): string {
+/** The branch prefix for an App's agents (`<app slug>/`), or `agent/` without an App. */
+export function getAgentBranchPrefix(appSlug?: string): string {
+  const slug = appSlug?.trim().toLowerCase();
+  return slug && /^[a-z0-9][a-z0-9-]*$/.test(slug) ? `${slug}/` : GITHUB_AGENT_BRANCH_PREFIX;
+}
+
+export function assertAgentBranch(branch: string, field = 'branch', prefixes: string[] = [GITHUB_AGENT_BRANCH_PREFIX]): string {
   const name = branch.trim().replace(/^refs\/heads\//, '');
+  const prefix = prefixes.find((candidate) => name.startsWith(candidate));
   if (
-    !name.startsWith(GITHUB_AGENT_BRANCH_PREFIX)
-    || name.length === GITHUB_AGENT_BRANCH_PREFIX.length
+    !prefix
+    || name.length === prefix.length
     || !/^[A-Za-z0-9._/-]+$/.test(name)
     || name.includes('..')
     || name.endsWith('/')
     || name.endsWith('.lock')
   ) {
-    throw new Error(`${field} must be a branch under ${GITHUB_AGENT_BRANCH_PREFIX}, such as ${GITHUB_AGENT_BRANCH_PREFIX}issue-123.`);
+    throw new Error(`${field} must be a branch under ${prefixes[0]}, such as ${prefixes[0]}issue-123.`);
   }
   return name;
 }
@@ -160,7 +169,7 @@ async function readExistingModes(
  * yet, and moves the branch to the new commit without forcing it.
  */
 export async function pushAgentBranchFiles(octokit: Octokit, input: PushAgentBranchInput): Promise<PushAgentBranchResult> {
-  const branch = assertAgentBranch(input.branch);
+  const branch = assertAgentBranch(input.branch, 'branch', [input.branchPrefix ?? GITHUB_AGENT_BRANCH_PREFIX]);
   const files = normalizeAgentBranchFiles(input.files);
   const message = input.message.trim();
   if (!message) {
