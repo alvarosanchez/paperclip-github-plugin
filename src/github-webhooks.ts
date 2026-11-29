@@ -10,14 +10,19 @@
 
 export const GITHUB_WEBHOOK_ENDPOINT_KEY = 'github';
 
-/** Events a route can name. `ci_completed` is derived from `check_suite` and `workflow_run`. */
+/**
+ * Events a route can name. `ci_completed` is derived from `check_suite` and `workflow_run`;
+ * `ci_approval_requested` from a `workflow_run` of a fork pull request that waits for a maintainer
+ * to approve it (conclusion `action_required`), as GitHub does for first-time contributors.
+ */
 export const GITHUB_ROUTE_EVENTS = [
   'pull_request',
   'issues',
   'issue_comment',
   'pull_request_review',
   'pull_request_review_comment',
-  'ci_completed'
+  'ci_completed',
+  'ci_approval_requested'
 ] as const;
 
 export type GitHubRouteEvent = (typeof GITHUB_ROUTE_EVENTS)[number];
@@ -28,7 +33,8 @@ const DEFAULT_ROUTE_ACTIONS: Record<GitHubRouteEvent, string[]> = {
   issue_comment: ['created'],
   pull_request_review: ['submitted'],
   pull_request_review_comment: ['created'],
-  ci_completed: ['completed']
+  ci_completed: ['completed'],
+  ci_approval_requested: ['completed']
 };
 
 const COMMENT_EVENTS = new Set<GitHubRouteEvent>(['issue_comment', 'pull_request_review_comment', 'pull_request_review']);
@@ -448,6 +454,11 @@ export interface GitHubCiCompletion {
   appSlug?: string;
 }
 
+/** Whether a CI completion is a fork pull request's workflow run waiting for a maintainer's approval. */
+export function isGitHubCiApprovalRequest(ci: GitHubCiCompletion): boolean {
+  return ci.source === 'workflow_run' && ci.conclusion === 'action_required';
+}
+
 export function describeGitHubCiCompletion(event: string, payload: unknown): GitHubCiCompletion | undefined {
   const body = asRecord(payload);
   if (body.action !== 'completed' || (event !== 'check_suite' && event !== 'workflow_run')) {
@@ -589,7 +600,11 @@ export function renderGitHubEventPrompt(route: GitHubEventRoute, subject: GitHub
   if (details.length > 0) lines.push(`Details: ${details.join(', ')}`);
   if (subject.labels.length > 0) lines.push(`Labels: ${subject.labels.join(', ')}`);
   if (subject.label) lines.push(`Label ${subject.action === 'unlabeled' ? 'removed' : 'added'}: ${subject.label}${subject.senderLogin ? ` by ${subject.senderLogin}` : ''}`);
-  if (subject.ci) lines.push(`CI: finished${subject.ci.conclusion ? ` (${subject.ci.conclusion})` : ''}`);
+  if (subject.event === 'ci_approval_requested') {
+    lines.push('CI: workflow runs of this fork pull request wait for approval before they can run');
+  } else if (subject.ci) {
+    lines.push(`CI: finished${subject.ci.conclusion ? ` (${subject.ci.conclusion})` : ''}`);
+  }
   if (subject.review?.state) lines.push(`Review state: ${subject.review.state}`);
   if (subject.comment) {
     const location = subject.comment.path ? ` on ${subject.comment.path}${subject.comment.line ? `:${subject.comment.line}` : ''}` : '';
@@ -614,6 +629,10 @@ export function renderGitHubEventPrompt(route: GitHubEventRoute, subject: GitHub
 export function getGitHubWakeDedupeKey(route: GitHubEventRoute, subject: GitHubEventSubject, deliveryId: string): string {
   if (subject.event === 'ci_completed' && subject.headSha) {
     return `${route.id}|${subject.repository}#${subject.number}|ci|${subject.headSha}`;
+  }
+  if (subject.event === 'ci_approval_requested' && subject.headSha) {
+    // Every workflow of the commit asks for approval at once; one wake covers them all.
+    return `${route.id}|${subject.repository}#${subject.number}|approval|${subject.headSha}`;
   }
   return `${route.id}|${deliveryId}`;
 }

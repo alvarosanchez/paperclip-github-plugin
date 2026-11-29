@@ -7,10 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { Octokit } from '@octokit/rest';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
 import { getGitHubAgentToolDeclaration, GITHUB_AGENT_BRANCH_PREFIX } from './github-agent-tools.ts';
+import { approveForkPullRequestWorkflows } from './github-fork-ci.ts';
 import { assertAgentBranch, getAgentBranchPrefix, pushAgentBranchFiles } from './github-branch-publish.ts';
 import { getSandboxRun, isFullCommitSha, normalizeSandboxRunInput, normalizeSandboxRunnerUrl, normalizeSandboxWait, startSandboxRun, type SandboxRunResult } from './sandbox-runner.ts';
 import {
   describeGitHubCiCompletion,
+  isGitHubCiApprovalRequest,
   describeGitHubEvent,
   getGitHubTrustLevel,
   isGitHubHandoffRoute,
@@ -1610,8 +1612,10 @@ async function resolveGitHubCiSubjects(
     repositoryUrl: repository.url
   });
   const headers = { 'X-GitHub-Api-Version': GITHUB_API_VERSION };
-  const summaries = await readGitHubCheckRunSummaries(octokit, repository, ci.headSha);
-  if (!isGitHubCiFinished(summaries, company.appSlug)) {
+  const approval = isGitHubCiApprovalRequest(ci);
+  // A run waiting for approval has not run anything, so there is no CI result to wait for.
+  const summaries = approval ? [] : await readGitHubCheckRunSummaries(octokit, repository, ci.headSha);
+  if (!approval && !isGitHubCiFinished(summaries, company.appSlug)) {
     return [];
   }
 
@@ -1629,7 +1633,7 @@ async function resolveGitHubCiSubjects(
       .map((pullRequest) => pullRequest.number);
   }
 
-  const conclusion = summarizeGitHubCiConclusion(summaries, company.appSlug);
+  const conclusion = approval ? 'action_required' : summarizeGitHubCiConclusion(summaries, company.appSlug);
   const subjects: GitHubEventSubject[] = [];
   for (const number of pullRequestNumbers) {
     const { data: pullRequest } = await octokit.rest.pulls.get({
@@ -1648,7 +1652,7 @@ async function resolveGitHubCiSubjects(
       pull_request: pullRequest
     });
     if (subject) {
-      subjects.push({ ...subject, event: 'ci_completed', ci: { conclusion, source: ci.source } });
+      subjects.push({ ...subject, event: approval ? 'ci_approval_requested' : 'ci_completed', ci: { conclusion, source: ci.source } });
     }
   }
   return subjects;
@@ -1708,7 +1712,10 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
 
   const failures: string[] = [];
   for (const company of companies) {
-    const routes = company.routes.filter((route) => (ci ? route.event === 'ci_completed' : route.event !== 'ci_completed'));
+    const ciRouteEvent = ci ? (isGitHubCiApprovalRequest(ci) ? 'ci_approval_requested' : 'ci_completed') : undefined;
+    const routes = company.routes.filter((route) => (ciRouteEvent
+      ? route.event === ciRouteEvent
+      : route.event !== 'ci_completed' && route.event !== 'ci_approval_requested'));
     if (routes.length === 0) {
       continue;
     }
@@ -5239,6 +5246,24 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       { ...data, run }
     );
   }
+
+  ctx.tools.register(
+    'approve_pull_request_workflows',
+    getGitHubAgentToolDeclaration('approve_pull_request_workflows'),
+    async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'approve_pull_request_workflows', params, runCtx, async () => {
+      const input = getToolInputRecord(params);
+      const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
+      const octokit = await createAgentToolOctokit(runCtx, 'approve_pull_request_workflows', target.repository);
+      const result = await approveForkPullRequestWorkflows(octokit, target.repository.owner, target.repository.repo, target.pullRequestNumber);
+      const label = `pull request #${target.pullRequestNumber} in ${formatRepositoryLabel(target.repository)}`;
+      const content = result.refused.length > 0
+        ? `Approved nothing for ${label}: ${result.refused.join('; ')}. A maintainer has to approve its workflow runs.`
+        : result.approvedRunIds.length > 0
+          ? `Approved ${result.approvedRunIds.length} workflow run(s) for ${label} at ${result.headSha.slice(0, 7)}.`
+          : `No workflow run of ${label} waits for approval at ${result.headSha.slice(0, 7)}.`;
+      return buildToolSuccessResult(content, { repository: target.repository.url, ...result });
+    })
+  );
 
   ctx.tools.register(
     'run_in_sandbox',
