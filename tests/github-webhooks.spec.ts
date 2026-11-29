@@ -74,7 +74,8 @@ test('normalizeGitHubEventRoutes applies defaults and rejects invalid routes', (
     excludedAuthors: [],
     requireMention: true,
     authorTrust: 'any',
-    handoffLabels: []
+    handoffLabels: [],
+    ownPullRequestsOnly: false
   });
 
   assert.throws(() => normalizeGitHubEventRoutes({}), /JSON array/);
@@ -286,4 +287,34 @@ test('CI completion events, finish detection and dedupe keys', () => {
     'several CI suites finishing on one commit wake once'
   );
   assert.equal(matchGitHubEventRoutes([route], subject).length, 1);
+});
+
+test('ownPullRequestsOnly routes wake only for pull requests the App opened', () => {
+  const [ciRoute, commentRoute] = normalizeGitHubEventRoutes([
+    { id: 'fix-ci', event: 'ci_completed', agentId: 'engineer', ownPullRequestsOnly: true, includeDrafts: true },
+    { id: 'fix-comments', event: 'issue_comment', agentId: 'engineer', ownPullRequestsOnly: true, requireMention: false }
+  ]);
+  const context = { appSlug: 'cliponaut' };
+  const app = { login: 'cliponaut[bot]', type: 'Bot' };
+  const ci = (pullRequest: Record<string, unknown>) =>
+    ({ ...describeGitHubEvent('pull_request', pullRequestPayload({ action: 'completed', sender: { login: 'github-actions[bot]' } }, pullRequest))!, event: 'ci_completed' as const });
+
+  assert.equal(explainGitHubRouteMismatch(ciRoute, ci({ user: app, draft: true }), context), undefined, 'bot author and draft both count');
+  assert.equal(explainGitHubRouteMismatch(ciRoute, ci({}), context), 'not_own_pull_request');
+  assert.equal(explainGitHubRouteMismatch(ciRoute, ci({ user: { login: 'renovate[bot]', type: 'Bot' } }), context), 'not_own_pull_request');
+  assert.equal(explainGitHubRouteMismatch(ciRoute, ci({ user: app }), {}), 'not_own_pull_request', 'unknown App slug matches nothing');
+
+  const comment = (author: Record<string, unknown>, commenter: string, pullRequest = true) => describeGitHubEvent('issue_comment', {
+    action: 'created',
+    repository: { full_name: 'micronaut-projects/micronaut-core' },
+    sender: { login: commenter },
+    issue: { number: 5, title: 'Fix', user: author, labels: [], ...(pullRequest ? { pull_request: { url: 'x' } } : {}) },
+    comment: { body: 'Please also cover maps.', user: { login: commenter }, author_association: 'MEMBER' }
+  })!;
+  assert.equal(explainGitHubRouteMismatch(commentRoute, comment(app, 'maintainer'), context), undefined);
+  assert.equal(explainGitHubRouteMismatch(commentRoute, comment(app, 'cliponaut[bot]'), context), 'own_activity');
+  assert.equal(explainGitHubRouteMismatch(commentRoute, comment(app, 'maintainer', false), context), 'not_own_pull_request', 'an issue the App opened is not a pull request');
+  assert.equal(explainGitHubRouteMismatch(commentRoute, comment({ login: 'contributor' }, 'maintainer'), context), 'not_own_pull_request');
+
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', ownPullRequestsOnly: true }]), /not issues/);
 });

@@ -69,6 +69,7 @@ In **GitHub App events**:
   },
   { "id": "triage", "event": "issues", "agentId": "<triage agent id>", "authorTrust": "maintainer" },
   { "id": "fix", "event": "issues", "agentId": "<engineer agent id>", "handoffLabels": ["status: validated"] },
+  { "id": "fix-ci", "event": "ci_completed", "agentId": "<engineer agent id>", "ownPullRequestsOnly": true, "includeDrafts": true },
   { "id": "ask", "event": "issue_comment", "agentId": "<reviewer agent id>" }
 ]
 ```
@@ -83,6 +84,7 @@ In **GitHub App events**:
 | `requireMention` | Comment and review events wake only when the text mentions `@<app slug>`. Defaults to `true`. |
 | `authorTrust` | `maintainer` or `external` wakes only for issues and pull requests whose author is one. A maintainer is the repository owner, an organization member or a collaborator, from GitHub's `author_association`; everyone else is external. Defaults to `any`. Organization members who keep their membership private can show as external. |
 | `handoffLabels` | `issues` and `pull_request` routes: wake when one of these labels is added, which makes `labeled` the default action. The App's own labels wake these routes, so one agent can hand work to the next; anyone else must have write access, and a repository workflow (`github-actions[bot]`) counts as having it. |
+| `ownPullRequestsOnly` | Pull request, review, comment and CI routes: wake only for pull requests the App opened, so an agent follows up on its own work and nobody else's. Bot authors then count without `includeBotAuthors`. Not allowed on `issues` routes. |
 | `maxWakesPerExternalAuthorPerDay` | At most this many wakes a UTC day for each external author on this route: the commenter on comment events, else the issue or pull request author. Handoff routes are not limited. |
 | `instructions` | Text appended to the prompt, up to 4,000 characters. |
 
