@@ -3936,6 +3936,21 @@ test('The wake sweep leaves a wake the agent blocked after a successful run', as
   assert.equal(wakes.length, 1);
 });
 
+test('The wake sweep closes a wake whose run succeeded before a failed Paperclip follow-up blocked it', async () => {
+  const { harness, wakes, runs, wake, sweep, status, minutes, start } = await createWakeIssueHarness();
+  const { issueId } = await wake('aaaaaaa1', start);
+  // The review succeeded and left the issue open; Paperclip's continuation run then failed setup and blocked it.
+  runs.set(issueId, [
+    { status: 'succeeded', finishedAt: minutes(2).toISOString() },
+    { status: 'failed', finishedAt: minutes(3).toISOString() }
+  ]);
+  await harness.ctx.issues.update(issueId, { status: 'blocked' }, 'company-1');
+  const summary = await sweep(minutes(11));
+  assert.deepEqual([summary.closed, summary.rewoken], [1, 0]);
+  assert.equal(await status(issueId), 'done');
+  assert.equal(wakes.length, 1, 'finished work is not woken again');
+});
+
 test('A new head keeps an outdated wake whose run already started, and a failed wakeup cancels its issue', async () => {
   const { harness, runs, wake, status, start } = await createWakeIssueHarness();
   const first = await wake('aaaaaaa1', start);
