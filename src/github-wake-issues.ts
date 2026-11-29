@@ -37,6 +37,11 @@ interface GitHubWakeState {
   lastWakeAt: string;
   /** Set when the sweep blocked the issue, so a person reopening it starts a fresh round. */
   blocked?: boolean;
+  /**
+   * When a person reopened the issue the sweep had blocked. Runs that succeeded before it do not
+   * count as finished work; without it, every run of the issue counts.
+   */
+  roundStartedAt?: string;
 }
 
 function wakeStateKey(issueId: string) {
@@ -50,7 +55,12 @@ async function readWakeState(ctx: WakeIssueContext, issueId: string): Promise<Gi
   }
   const record = saved as Record<string, unknown>;
   return typeof record.attempts === 'number' && typeof record.lastWakeAt === 'string'
-    ? { attempts: record.attempts, lastWakeAt: record.lastWakeAt, ...(record.blocked === true ? { blocked: true } : {}) }
+    ? {
+        attempts: record.attempts,
+        lastWakeAt: record.lastWakeAt,
+        ...(record.blocked === true ? { blocked: true } : {}),
+        ...(typeof record.roundStartedAt === 'string' ? { roundStartedAt: record.roundStartedAt } : {})
+      }
     : undefined;
 }
 
@@ -110,10 +120,11 @@ async function readIssueRuns(
 ): Promise<{ active: boolean; last?: WakeIssueRun; succeededSince: boolean }> {
   const { runs } = await ctx.issues.summaries.getOrchestration({ issueId, companyId });
   const own = runs.filter((run) => run.issueId === issueId);
-  const last = [...own].sort((left, right) => runTime(right) - runTime(left))[0];
+  const recent = own.filter((run) => toTime(run.createdAt) >= since - RUN_CLOCK_SLACK_MS);
+  const last = [...recent].sort((left, right) => runTime(right) - runTime(left))[0];
   return {
     active: own.some((run) => ACTIVE_RUN_STATUSES.has(run.status)),
-    succeededSince: own.some((run) => run.status === 'succeeded' && toTime(run.createdAt) >= since - RUN_CLOCK_SLACK_MS),
+    succeededSince: recent.some((run) => run.status === 'succeeded'),
     ...(last ? { last } : {})
   };
 }
@@ -236,7 +247,8 @@ export interface GitHubWakeReconcileSummary {
  *
  * - the last run succeeded: the agent finished but left the issue open, so the sweep closes it, or
  *   leaves it alone when the agent blocked it on purpose;
- * - a run since the last wake succeeded but a later one failed: Paperclip's own follow-up run for
+ * - a run of this round succeeded (since the issue was created, or since a person reopened it)
+ *   but a later one failed: Paperclip's own follow-up run for
  *   the open issue failed after the work was done, so the sweep closes it, even when blocked;
  * - there is no run, or the last one failed, timed out or was cancelled: the sweep wakes the agent
  *   again, and blocks the issue after {@link GITHUB_WAKE_MAX_ATTEMPTS} wakes.
@@ -290,7 +302,10 @@ async function reconcileWakeIssue(
     return;
   }
 
-  const runs = await readIssueRuns(ctx, issue.id, companyId, lastWakeAt);
+  // Count every success of this round, not only those after the last wake: a retry the sweep
+  // started after a successful run must not hide that the work was done.
+  const roundStartedAt = reopened ? now.toISOString() : state?.roundStartedAt;
+  const runs = await readIssueRuns(ctx, issue.id, companyId, roundStartedAt ? toTime(roundStartedAt) : 0);
   if (runs.active) {
     return;
   }
@@ -313,7 +328,12 @@ async function reconcileWakeIssue(
 
   if (attempts >= GITHUB_WAKE_MAX_ATTEMPTS) {
     await ctx.issues.update(issue.id, { status: 'blocked' }, companyId);
-    await writeWakeState(ctx, issue.id, { attempts, lastWakeAt: state?.lastWakeAt ?? now.toISOString(), blocked: true });
+    await writeWakeState(ctx, issue.id, {
+      attempts,
+      lastWakeAt: state?.lastWakeAt ?? now.toISOString(),
+      blocked: true,
+      ...(roundStartedAt ? { roundStartedAt } : {})
+    });
     summary.blocked += 1;
     ctx.logger.warn('A GitHub wake failed on every attempt; its issue is now blocked.', {
       companyId,
@@ -332,7 +352,11 @@ async function reconcileWakeIssue(
     reason: 'github:wake-retry',
     idempotencyKey: `${issue.id}|${now.toISOString()}`
   });
-  await writeWakeState(ctx, issue.id, { attempts: attempts + 1, lastWakeAt: now.toISOString() });
+  await writeWakeState(ctx, issue.id, {
+    attempts: attempts + 1,
+    lastWakeAt: now.toISOString(),
+    ...(roundStartedAt ? { roundStartedAt } : {})
+  });
   summary.rewoken += 1;
   ctx.logger.info('A GitHub wake had no successful run and was woken again.', {
     companyId,
