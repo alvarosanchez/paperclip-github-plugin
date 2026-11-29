@@ -36,6 +36,7 @@ import {
   type AgentMemoryEntry
 } from './agent-memory.ts';
 import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
+import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
   describeGitHubApp,
   GitHubInstallationTokenCache,
@@ -1367,6 +1368,24 @@ async function claimGitHubWebhookWake(ctx: PluginSetupContext, key: string): Pro
   return true;
 }
 
+async function releaseGitHubWebhookWake(ctx: PluginSetupContext, key: string): Promise<void> {
+  recentGitHubWebhookWakeKeys.delete(key);
+  try {
+    const saved = await ctx.state.get(GITHUB_WEBHOOK_WAKES_SCOPE);
+    const keys = isPlainRecord(saved) && Array.isArray(saved.keys)
+      ? saved.keys.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    if (keys.includes(key)) {
+      await ctx.state.set(GITHUB_WEBHOOK_WAKES_SCOPE, { keys: keys.filter((entry) => entry !== key) });
+    }
+  } catch (error) {
+    ctx.logger.warn('A GitHub wake key could not be released; the next delivery for it is skipped.', {
+      key,
+      error: getErrorMessage(error)
+    });
+  }
+}
+
 interface GitHubWebhookCompany {
   companyId: string;
   appSlug?: string;
@@ -1565,6 +1584,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
     return;
   }
 
+  const failures: string[] = [];
   for (const company of companies) {
     const routes = company.routes.filter((route) => (ci ? route.event === 'ci_completed' : route.event !== 'ci_completed'));
     if (routes.length === 0) {
@@ -1581,6 +1601,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
         headSha: ci?.headSha,
         error: getErrorMessage(error)
       });
+      failures.push(`CI ${ci?.repository ?? 'unknown'}@${ci?.headSha ?? 'unknown'}: ${getErrorMessage(error)}`);
       continue;
     }
 
@@ -1591,7 +1612,10 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
           continue;
         }
         try {
-          const { runId } = await ctx.agents.invoke(route.agentId, company.companyId, {
+          const { issueId, runId } = await wakeGitHubAgentThroughIssue(ctx, {
+            companyId: company.companyId,
+            route,
+            subject,
             prompt: renderGitHubEventPrompt(route, subject),
             reason: `github:${subject.event}.${subject.action}`
           });
@@ -1602,17 +1626,44 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
             repository: subject.repository,
             number: subject.number,
             event: `${subject.event}.${subject.action}`,
+            issueId,
             runId
           });
         } catch (error) {
+          // Release the key so a redelivery, or the next CI suite on the same commit, tries again.
+          await releaseGitHubWebhookWake(ctx, key);
+          failures.push(`${route.id} ${subject.repository}#${subject.number}: ${getErrorMessage(error)}`);
           ctx.logger.warn('GitHub event matched a route but the agent could not be woken.', {
             companyId: company.companyId,
             route: route.id,
             agentId: route.agentId,
+            repository: subject.repository,
+            number: subject.number,
             error: getErrorMessage(error)
           });
         }
       }
+    }
+  }
+
+  if (failures.length > 0) {
+    // Failing the delivery shows it in the App's delivery log, where it can be redelivered.
+    throw new Error(`GitHub event could not wake ${failures.length === 1 ? 'an agent' : `${failures.length} agents`}: ${failures.join('; ')}`);
+  }
+}
+
+async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
+  for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
+    try {
+      const summary = await reconcileGitHubWakeIssues(ctx, companyId);
+      if (summary.rewoken > 0 || summary.blocked > 0 || summary.failed > 0) {
+        ctx.logger.info('GitHub wake issues reconciled.', { companyId, ...summary });
+      }
+    } catch (error) {
+      ctx.logger.warn('GitHub wake issues could not be listed for reconciliation.', {
+        companyId,
+        error: getErrorMessage(error)
+      });
     }
   }
 }
@@ -5668,6 +5719,7 @@ const plugin = definePlugin({
     });
 
     registerGitHubAgentTools(ctx);
+    ctx.jobs.register(GITHUB_WAKE_RECONCILE_JOB_KEY, () => reconcileGitHubWakes(ctx));
   },
   async onShutdown() {
     pluginRuntimeContext = null;

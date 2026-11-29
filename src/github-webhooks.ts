@@ -1,7 +1,7 @@
 /**
  * GitHub webhook routing: a GitHub App delivers signed events to the plugin, and each event that
  * matches a company's routes wakes the route's Paperclip agent with a short, deterministic prompt.
- * Nothing here creates or syncs Paperclip issues; GitHub stays the system of record.
+ * GitHub stays the system of record; github-wake-issues.ts turns each wake into a hidden Paperclip issue.
  *
  * Everything in this module is pure and browser-safe, so the settings page validates routes with the
  * same rules and the matching rules can be tested without a host. Signature checks live in

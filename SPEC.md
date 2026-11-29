@@ -1,6 +1,6 @@
 # GitHub plugin specification
 
-The plugin gives the agents of a Paperclip company one GitHub identity, GitHub tools, wakes from GitHub App webhooks, and a shared memory. GitHub is the system of record: the plugin MUST NOT create, update or sync Paperclip issues or projects.
+The plugin gives the agents of a Paperclip company one GitHub identity, GitHub tools, wakes from GitHub App webhooks, and a shared memory. GitHub is the system of record: the plugin MUST NOT sync GitHub issues or pull requests into Paperclip issues or projects. Its only Paperclip issues are hidden wake issues (see Webhook wakes).
 
 ## Settings
 
@@ -29,7 +29,10 @@ Saving one company's settings MUST NOT change another company's.
 - The plugin MUST declare one webhook endpoint, `github`.
 - A delivery carries no company context. The worker MUST find the companies whose App installation matches by reading each company's own config, and MUST NOT read instance-wide config.
 - The worker MUST verify the HMAC-SHA256 signature against each candidate company's webhook secret before using the payload, and MUST reject a delivery no company verifies.
-- Each route that matches wakes its agent once per delivery through `agents.invoke`, with no Paperclip task. Redeliveries and repeated CI completions for one head commit MUST NOT wake a route twice.
+- Each route that matches wakes its agent once per delivery by creating a wake issue assigned to the agent and requesting a wakeup for it. Wake issues MUST use the origin kind `plugin:paperclip-github-plugin:operation:wake`, so they stay out of default issue lists, and their title MUST contain no GitHub text. Wakes MUST NOT go through `agents.invoke`, whose wakes share one task scope and overwrite each other's prompts.
+- Redeliveries and repeated CI completions for one head commit MUST NOT wake a route twice. A wake that fails MUST cancel its issue, release its dedupe key and fail the delivery.
+- A new CI wake for a pull request MUST cancel that route's wake issues for the same pull request that are `todo` with no run.
+- The `wakes.reconcile` job MUST run every 5 minutes. For an open wake issue with no queued or running run, 10 minutes after its last wake doubled per attempt, it MUST close the issue when the last run succeeded (unless the agent blocked it), MUST wake the agent again when there was no run or the run failed, and MUST block the issue after 3 wakes. It MUST NOT wake an agent again after a successful run.
 - `ci_completed` MUST fire only when every check run on the pull request head has finished, not counting the App's own checks.
 - The App's own activity MUST NOT wake an agent. Comment routes require an App mention unless `requireMention` is `false`.
 - The wake prompt MUST mark GitHub text as untrusted.

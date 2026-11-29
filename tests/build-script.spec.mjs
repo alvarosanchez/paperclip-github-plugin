@@ -70,13 +70,13 @@ test('documents and enforces the Paperclip 2026.831 company-scoped boundary', as
 
   assert.match(readme, /"type": "secret_ref"/);
   assert.match(readme, /tool gateway/i);
-  assert.match(spec, /MUST NOT create, update or sync Paperclip issues or projects/);
+  assert.match(spec, /MUST NOT sync GitHub issues or pull requests into Paperclip issues or projects/);
   assert.match(spec, /MUST NOT read instance-wide config/);
   assert.match(spec, /no strict host-version gate/);
   assert.match(workerSource, /multiCompanyConfig:\s*true/);
   assert.match(workerSource, /async onConfigChanged\(/);
   assert.doesNotMatch(workerSource, /async onHealth\(/);
-  assert.doesNotMatch(workerSource, /ctx\.issues\.|ctx\.projects\.|ctx\.jobs\./, 'the worker no longer touches Paperclip issues, projects or jobs');
+  assert.doesNotMatch(workerSource, /ctx\.issues\.|ctx\.projects\./, 'only github-wake-issues.ts touches Paperclip issues');
   assert.doesNotMatch(manifestSource, /minimumHostVersion|minimumPaperclipVersion/);
   assert.doesNotMatch(manifestSource, /external\.objects\.|commentAnnotation|watchdog/i);
 });
