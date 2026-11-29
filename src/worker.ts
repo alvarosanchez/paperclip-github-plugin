@@ -180,6 +180,8 @@ interface GitHubSyncConfig {
   sandboxRunnerUrls?: Record<string, string>;
   /** Secret holding the build sandbox runner's bearer token, per company. */
   sandboxRunnerTokenRefs?: GitHubTokenRefs;
+  /** False leaves the AI-authorship footer off what agents write to GitHub. */
+  aiAuthorshipFooter?: boolean;
 }
 
 interface ResolvedGitHubTokenSource {
@@ -2111,6 +2113,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     : undefined;
 
   return {
+    ...(record.aiAuthorshipFooter === false ? { aiAuthorshipFooter: false } : {}),
     ...(sandboxRunnerTokenRefs ? { sandboxRunnerTokenRefs } : {}),
     ...(sandboxRunnerUrls && Object.keys(sandboxRunnerUrls).length > 0 ? { sandboxRunnerUrls } : {}),
     ...(githubAppsByCompanyId ? { githubAppsByCompanyId } : {}),
@@ -3835,27 +3838,35 @@ function formatAiAuthorshipFooter(subject: AiAuthorshipFooterSubject, llmModel?:
 function appendAiAuthorshipFooter(
   body: string,
   subject: AiAuthorshipFooterSubject,
-  llmModel?: string
+  llmModel: string | undefined,
+  footer = true
 ): string {
   const trimmedBody = stripAiAuthorshipFooter(body).trim();
   if (!trimmedBody) {
     throw new Error('Comment body cannot be empty.');
   }
 
-  return `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}`;
+  return footer ? `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}` : trimmedBody;
 }
 
 function appendOptionalAiAuthorshipFooter(
   body: string,
   subject: AiAuthorshipFooterSubject,
-  llmModel?: string
+  llmModel: string | undefined,
+  footer = true
 ): string | undefined {
   const trimmedBody = stripAiAuthorshipFooter(body).trim();
   if (!trimmedBody) {
     return undefined;
   }
 
-  return `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}`;
+  return footer ? `${trimmedBody}${formatAiAuthorshipFooter(subject, llmModel)}` : trimmedBody;
+}
+
+/** Whether agent text written to GitHub gets the AI-authorship footer; on unless the config sets aiAuthorshipFooter false. */
+async function isAiAuthorshipFooterEnabled(ctx: PluginSetupContext, companyId?: string): Promise<boolean> {
+  const config = await getResolvedConfig(ctx, normalizeCompanyId(companyId));
+  return config.aiAuthorshipFooter !== false;
 }
 
 type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES';
@@ -4729,7 +4740,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         : undefined;
       const llmModel = normalizeOptionalToolString(input.llmModel);
       const body = Object.prototype.hasOwnProperty.call(input, 'body') && typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'issue description', llmModel)
+        ? appendOptionalAiAuthorshipFooter(input.body, 'issue description', llmModel, await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId))
         : undefined;
       const milestoneNumber = Object.prototype.hasOwnProperty.call(input, 'milestoneNumber')
         ? input.milestoneNumber === null
@@ -4910,7 +4921,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const input = getToolInputRecord(params);
       const target = await resolveGitHubIssueToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'add_issue_comment', target.repository);
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel));
+      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel), await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId));
       const response = await octokit.rest.issues.createComment({
         owner: target.repository.owner,
         repo: target.repository.repo,
@@ -5009,7 +5020,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         : undefined;
       const llmModel = normalizeOptionalToolString(input.llmModel);
       const body = Object.prototype.hasOwnProperty.call(input, 'body') && typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', llmModel)
+        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', llmModel, await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId))
         : undefined;
       const base = normalizeOptionalToolString(input.base);
       const state = input.state === 'open' || input.state === 'closed' ? input.state : undefined;
@@ -5134,7 +5145,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         throw new Error('base and title are required.');
       }
       const body = typeof input.body === 'string'
-        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', normalizeOptionalToolString(input.llmModel))
+        ? appendOptionalAiAuthorshipFooter(input.body, 'pull request description', normalizeOptionalToolString(input.llmModel), await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId))
         : undefined;
       if (!body) {
         throw new Error('body is required.');
@@ -5419,7 +5430,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         throw new Error('threadId is required.');
       }
 
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel));
+      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'comment', normalizeOptionalToolString(input.llmModel), await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId));
       const octokit = await createAgentToolOctokit(runCtx, 'reply_to_review_thread');
       const response = await octokit.graphql<GitHubAddPullRequestReviewThreadReplyMutationResult>(
         GITHUB_ADD_PULL_REQUEST_REVIEW_THREAD_REPLY_MUTATION,
@@ -5559,7 +5570,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const input = getToolInputRecord(params);
       const event = normalizePullRequestReviewEvent(input.event);
       const comments = normalizePullRequestReviewComments(input.comments);
-      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'review', normalizeOptionalToolString(input.llmModel));
+      const body = appendAiAuthorshipFooter(String(input.body ?? ''), 'review', normalizeOptionalToolString(input.llmModel), await isAiAuthorshipFooterEnabled(ctx, runCtx.companyId));
       const commitId = normalizeOptionalToolString(input.commitId);
       const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'submit_pull_request_review', target.repository);

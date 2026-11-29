@@ -46,7 +46,7 @@ Saving one company's settings MUST NOT change another company's.
 ## Agent tools
 
 - Every tool that targets an issue or pull request MUST require `repository` and the issue or pull request number. No tool takes a Paperclip issue id.
-- Content an agent writes to GitHub MUST carry the AI-authorship footer, naming `llmModel` when given.
+- Content an agent writes to GitHub MUST carry the AI-authorship footer, naming `llmModel` when given, unless the plugin config sets `aiAuthorshipFooter` to `false`.
 - `submit_pull_request_review` MUST refuse `APPROVE`.
 - `create_check_run` and `update_check_run` need App authentication and MUST explain that when called with a token.
 - `push_branch_files` and `create_pull_request` MUST refuse any branch outside `agent/`, and `push_branch_files` MUST refuse paths outside the repository, under `.git`, `.github/workflows/` or `.github/actions/`, or through a symbolic link or submodule, and MUST never force a branch.

@@ -672,6 +672,37 @@ test('add_issue_comment appends the required AI footer with the llm model', asyn
 });
 
 
+test('aiAuthorshipFooter false leaves the footer off and still strips one the agent wrote', async () => {
+  const harness = await createGitHubAgentToolHarness({ config: { githubToken: TEST_GITHUB_TOKEN, aiAuthorshipFooter: false } });
+  const originalFetch = globalThis.fetch;
+  let postedBody = '';
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/issues/12/comments') {
+      const requestBody = getJsonRequestBody(init);
+      postedBody = typeof requestBody?.body === 'string' ? requestBody.body : '';
+      return jsonResponse({ id: 9003, html_url: 'https://github.com/paperclipai/example-repo/issues/12#issuecomment-9003', body: postedBody, created_at: '2026-04-12T10:02:00Z', user: { login: 'paperclip-bot' } }, 201);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('add_issue_comment', {
+      repository: 'https://github.com/paperclipai/example-repo',
+      issueNumber: 12,
+      body: 'I am investigating this now.\n\n---\n###### ✨ This comment was AI-generated using gpt-5.4',
+      llmModel: 'gpt-5.4'
+    }, { companyId: 'company-1', projectId: 'project-1' });
+
+    assert.ok(!result.error);
+    assert.equal(postedBody, 'I am investigating this now.');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 test('add_issue_comment appends a generic AI footer when llmModel is omitted', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;

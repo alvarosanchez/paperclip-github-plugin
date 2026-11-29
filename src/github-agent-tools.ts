@@ -37,7 +37,7 @@ const projectNumberProperty = {
 
 const llmModelProperty = {
   type: 'string',
-  description: 'Exact LLM name used to draft the GitHub content. When provided, the plugin includes it in the mandatory AI-authorship footer.'
+  description: 'Exact LLM name used to draft the GitHub content. When provided, the plugin includes it in the AI-authorship footer, if the footer is on.'
 } as const;
 
 const issueTargetSchema = {
