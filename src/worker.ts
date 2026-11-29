@@ -1821,6 +1821,8 @@ async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
 
 const GITHUB_BACKLOG_STATE_KEY = 'paperclip-github-plugin-backlog';
 const GITHUB_BACKLOG_SEARCH_PAGE_SIZE = 50;
+/** Pages read per query and hour, so items that were woken or do not match do not hide older ones. */
+const GITHUB_BACKLOG_SEARCH_PAGES = 5;
 
 /** The backlog item as a route subject, or undefined when it is not ready (CI still running). */
 async function describeGitHubBacklogItem(
@@ -1888,61 +1890,67 @@ async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date())
         if (remaining <= 0) {
           break;
         }
-        let items: Record<string, unknown>[];
-        try {
-          const { data } = await octokit.rest.search.issuesAndPullRequests({
-            q: query,
-            sort: 'created',
-            order: 'desc',
-            per_page: GITHUB_BACKLOG_SEARCH_PAGE_SIZE,
-            headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
-          });
-          items = data.items as unknown as Record<string, unknown>[];
-        } catch (error) {
-          ctx.logger.warn('The GitHub backlog search failed.', { companyId, route: route.id, query, error: getErrorMessage(error) });
-          continue;
-        }
-        for (const item of items) {
-          if (remaining <= 0) {
+        for (let page = 1; page <= GITHUB_BACKLOG_SEARCH_PAGES && remaining > 0; page += 1) {
+          let items: Record<string, unknown>[];
+          try {
+            const { data } = await octokit.rest.search.issuesAndPullRequests({
+              q: query,
+              sort: 'created',
+              order: 'desc',
+              per_page: GITHUB_BACKLOG_SEARCH_PAGE_SIZE,
+              page,
+              headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+            });
+            items = data.items as unknown as Record<string, unknown>[];
+          } catch (error) {
+            ctx.logger.warn('The GitHub backlog search failed.', { companyId, route: route.id, query, error: getErrorMessage(error) });
             break;
           }
-          const repositoryName = String(item.repository_url ?? '').replace(/^https:\/\/api\.github\.com\/repos\//, '').toLowerCase();
-          const itemKey = `${repositoryName}#${String(item.number)}`;
-          if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+$/.test(itemKey) || state.woken[route.id]?.includes(itemKey)) {
-            continue;
+          for (const item of items) {
+            if (remaining <= 0) {
+              break;
+            }
+            const repositoryName = String(item.repository_url ?? '').replace(/^https:\/\/api\.github\.com\/repos\//, '').toLowerCase();
+            const itemKey = `${repositoryName}#${String(item.number)}`;
+            if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+$/.test(itemKey) || state.woken[route.id]?.includes(itemKey)) {
+              continue;
+            }
+            let subject: GitHubEventSubject | undefined;
+            try {
+              subject = await describeGitHubBacklogItem(octokit, route, repositoryName, item, appSlug);
+            } catch (error) {
+              ctx.logger.warn('A GitHub backlog item could not be read.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
+              continue;
+            }
+            if (!subject || explainGitHubBacklogMismatch(route, subject, appSlug)) {
+              continue;
+            }
+            // CI wakes share the webhook's per-commit key, so a commit is never reviewed twice.
+            const key = `${companyId}|${route.event === 'ci_completed' ? getGitHubWakeDedupeKey(route, subject, GITHUB_BACKLOG_ACTION) : `backlog|${route.id}|${itemKey}`}`;
+            if (!await claimGitHubWebhookWake(ctx, key)) {
+              rememberGitHubBacklogWake(state, route.id, itemKey);
+              state.counts[route.id] -= 1;
+              continue;
+            }
+            try {
+              const { issueId } = await wakeGitHubAgentThroughIssue(ctx, {
+                companyId,
+                route,
+                subject,
+                prompt: renderGitHubEventPrompt(route, subject),
+                reason: `github:${subject.event}.${GITHUB_BACKLOG_ACTION}`
+              });
+              rememberGitHubBacklogWake(state, route.id, itemKey);
+              remaining -= 1;
+              await ctx.state.set(scope, state);
+              ctx.logger.info('A GitHub backlog item woke an agent.', { companyId, route: route.id, agentId: route.agentId, item: itemKey, issueId });
+            } catch (error) {
+              await releaseGitHubWebhookWake(ctx, key);
+              ctx.logger.warn('A GitHub backlog item matched a route but the agent could not be woken.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
+            }
           }
-          let subject: GitHubEventSubject | undefined;
-          try {
-            subject = await describeGitHubBacklogItem(octokit, route, repositoryName, item, appSlug);
-          } catch (error) {
-            ctx.logger.warn('A GitHub backlog item could not be read.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
-            continue;
-          }
-          if (!subject || explainGitHubBacklogMismatch(route, subject, appSlug)) {
-            continue;
-          }
-          // CI wakes share the webhook's per-commit key, so a commit is never reviewed twice.
-          const key = `${companyId}|${route.event === 'ci_completed' ? getGitHubWakeDedupeKey(route, subject, GITHUB_BACKLOG_ACTION) : `backlog|${route.id}|${itemKey}`}`;
-          if (!await claimGitHubWebhookWake(ctx, key)) {
-            rememberGitHubBacklogWake(state, route.id, itemKey);
-            state.counts[route.id] -= 1;
-            continue;
-          }
-          try {
-            const { issueId } = await wakeGitHubAgentThroughIssue(ctx, {
-              companyId,
-              route,
-              subject,
-              prompt: renderGitHubEventPrompt(route, subject),
-              reason: `github:${subject.event}.${GITHUB_BACKLOG_ACTION}`
-            });
-            rememberGitHubBacklogWake(state, route.id, itemKey);
-            remaining -= 1;
-            await ctx.state.set(scope, state);
-            ctx.logger.info('A GitHub backlog item woke an agent.', { companyId, route: route.id, agentId: route.agentId, item: itemKey, issueId });
-          } catch (error) {
-            await releaseGitHubWebhookWake(ctx, key);
-            ctx.logger.warn('A GitHub backlog item matched a route but the agent could not be woken.', { companyId, route: route.id, item: itemKey, error: getErrorMessage(error) });
+          if (items.length < GITHUB_BACKLOG_SEARCH_PAGE_SIZE) {
+            break;
           }
         }
       }
