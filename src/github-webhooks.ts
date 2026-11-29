@@ -74,6 +74,11 @@ export interface GitHubEventRoute {
    * one agent can hand work to the next. Sets the default actions to `labeled`.
    */
   handoffLabels: string[];
+  /**
+   * Pull request events only: wake only for pull requests the App itself opened, so an agent
+   * follows up on its own work (CI, reviews, comments) and nobody else's. Bot authors then count.
+   */
+  ownPullRequestsOnly: boolean;
   /** At most this many wakes a day for each external author (by UTC day). No limit when unset. */
   maxWakesPerExternalAuthorPerDay?: number;
   instructions?: string;
@@ -174,6 +179,9 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
     }
 
     const handoffLabels = normalizeStringList(record.handoffLabels, true);
+    if (record.ownPullRequestsOnly === true && routeEvent === 'issues') {
+      throw new Error(`${label}: ownPullRequestsOnly applies to pull request events, not issues.`);
+    }
     if (handoffLabels.length > 0 && !LABEL_EVENTS.has(routeEvent)) {
       throw new Error(`${label}: handoffLabels only apply to issues and pull_request routes.`);
     }
@@ -206,6 +214,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       requireMention: record.requireMention !== false,
       authorTrust: authorTrust as GitHubRouteAuthorTrust,
       handoffLabels,
+      ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       ...(maxWakesPerExternalAuthorPerDay ? { maxWakesPerExternalAuthorPerDay } : {}),
       ...(instructions ? { instructions } : {})
     };
@@ -505,8 +514,12 @@ export function explainGitHubRouteMismatch(
     return 'own_activity';
   }
 
+  if (route.ownPullRequestsOnly) {
+    if (subject.kind !== 'pull_request' || !isAppLogin(subject.authorLogin, context.appSlug)) return 'not_own_pull_request';
+  } else if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) {
+    return 'bot_author';
+  }
   if (subject.draft && !route.includeDrafts) return 'draft';
-  if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) return 'bot_author';
   const author = subject.authorLogin?.toLowerCase();
   if (author && route.excludedAuthors.includes(author)) return 'excluded_author';
   if (route.authorTrust !== 'any' && getGitHubTrustLevel(subject.authorAssociation) !== route.authorTrust) return 'author_trust';
