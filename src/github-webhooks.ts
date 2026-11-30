@@ -96,6 +96,8 @@ export interface GitHubEventRoute {
    * already match the route but arrived before it existed (the backlog), newest first, each once.
    */
   backlogPerDay?: number;
+  /** With `backlogPerDay`: only items updated within this many days enter the backlog. */
+  backlogUpdatedWithinDays?: number;
   /** At most this many wakes a day for each external author (by UTC day). No limit when unset. */
   maxWakesPerExternalAuthorPerDay?: number;
   /**
@@ -212,6 +214,17 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       }
       backlogPerDay = perDay;
     }
+    let backlogUpdatedWithinDays: number | undefined;
+    if (record.backlogUpdatedWithinDays !== undefined && record.backlogUpdatedWithinDays !== null) {
+      const days = record.backlogUpdatedWithinDays;
+      if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 3650) {
+        throw new Error(`${label}: backlogUpdatedWithinDays must be a whole number from 1 to 3650.`);
+      }
+      if (!backlogPerDay) {
+        throw new Error(`${label}: backlogUpdatedWithinDays needs backlogPerDay.`);
+      }
+      backlogUpdatedWithinDays = days;
+    }
     if (record.ownPullRequestsOnly === true && routeEvent === 'issues') {
       throw new Error(`${label}: ownPullRequestsOnly applies to pull request events, not issues.`);
     }
@@ -258,6 +271,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       addLabels,
       ...(backlogPerDay ? { backlogPerDay } : {}),
+      ...(backlogUpdatedWithinDays ? { backlogUpdatedWithinDays } : {}),
       ...(maxWakesPerExternalAuthorPerDay ? { maxWakesPerExternalAuthorPerDay } : {}),
       ...(instructions ? { instructions } : {})
     };

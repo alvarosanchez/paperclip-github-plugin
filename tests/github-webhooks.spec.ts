@@ -348,3 +348,11 @@ test('backlogPerDay is limited to issues and ci_completed routes and to 20 a day
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a', backlogPerDay: 3 }]), /issues and ci_completed routes only/);
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogPerDay: 21 }]), /from 1 to 20/);
 });
+
+test('backlogUpdatedWithinDays keeps stale items out of the backlog search', () => {
+  const [route] = normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', repositories: ['o/*'], backlogPerDay: 3, backlogUpdatedWithinDays: 90 }]);
+  assert.equal(route.backlogUpdatedWithinDays, 90);
+  assert.deepEqual(buildGitHubBacklogQueries(route, new Date('2026-11-30T10:00:00Z')), ['org:o is:pr is:open draft:false updated:>=2026-09-01']);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogUpdatedWithinDays: 90 }]), /needs backlogPerDay/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogPerDay: 1, backlogUpdatedWithinDays: 0 }]), /from 1 to 3650/);
+});

@@ -25,12 +25,16 @@ function quoteLabel(label: string): string {
  * GitHub search queries for a route's backlog, one per repository pattern (`owner/repo` or
  * `owner/*`). Labels narrow the search; everything else is checked on each item.
  */
-export function buildGitHubBacklogQueries(route: GitHubEventRoute): string[] {
+export function buildGitHubBacklogQueries(route: GitHubEventRoute, now: Date = new Date()): string[] {
   const parts = route.event === 'issues'
     ? ['is:issue', 'is:open']
     : ['is:pr', 'is:open', ...(route.includeDrafts ? [] : ['draft:false'])];
   if (route.skipPrivateRepositories) {
     parts.push('is:public');
+  }
+  if (route.backlogUpdatedWithinDays) {
+    const since = new Date(now.getTime() - route.backlogUpdatedWithinDays * 24 * 60 * 60 * 1000);
+    parts.push(`updated:>=${since.toISOString().slice(0, 10)}`);
   }
   if (route.handoffLabels.length > 0) {
     // A comma-separated label list matches any of them.
