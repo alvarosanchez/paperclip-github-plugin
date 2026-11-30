@@ -43,6 +43,7 @@ Saving one company's settings MUST NOT change another company's.
 - `requeue_for_agent` MUST refuse the caller's own routes, routes other than `issues` and `ci_completed`, closed items and items that do not match the route now, and MUST wake each route and item at most once (remembered in company state).
 - `retry_later` MUST only hand an issue back to `issues` routes with `backlogPerDay` of the calling agent, at most 3 times per route and issue, after which it MUST report that no retries are left.
 - `addLabels` MUST be added by the App only after the wake succeeded, on webhook and backlog wakes alike, MUST skip labels the item already has, and MUST NOT undo the wake when adding fails.
+- The issue field sync (`githubIssueFieldsByCompanyId`) MUST run only on verified deliveries, MUST set only open statuses (it MUST NOT close or reopen an issue), MUST change a field only when it differs, and MUST NOT fail the delivery or its wakes when GitHub refuses a change.
 - `maxWakesPerExternalAuthorPerDay` MUST count wakes per route and external author by UTC day in company state, and MUST NOT apply to handoff routes.
 - The wake prompt MUST mark GitHub text as untrusted and MUST state the author's trust level, and the commenter's on comment events.
 
