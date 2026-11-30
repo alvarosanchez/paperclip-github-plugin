@@ -26,6 +26,12 @@ export interface PushAgentBranchInput {
   branch: string;
   baseBranch?: string;
   expectedHeadSha?: string;
+  /**
+   * Makes the commit a merge of this branch into the branch with `mergeBranch`, such as the pull
+   * request's base when it conflicts. The commit's tree is `mergeBranch`'s tree plus `files`, so
+   * `files` must hold the merged content of every file this branch changes against `mergeBranch`.
+   */
+  mergeBranch?: string;
   message: string;
   files: AgentBranchFile[];
   /** Branch prefix the agent may push to, such as `cliponaut/`; defaults to `agent/`. */
@@ -36,6 +42,7 @@ export interface PushAgentBranchResult {
   branch: string;
   commitSha: string;
   parentSha: string;
+  mergedSha?: string;
   created: boolean;
   files: number;
 }
@@ -193,18 +200,33 @@ export async function pushAgentBranchFiles(octokit: Octokit, input: PushAgentBra
     throw new Error(`Branch ${branch} is at ${parentSha}, not ${input.expectedHeadSha}; read it again before pushing.`);
   }
 
-  const { data: parent } = await octokit.rest.git.getCommit({ owner, repo, commit_sha: parentSha, headers });
+  const mergeBranch = input.mergeBranch?.trim();
+  let mergedSha: string | undefined;
+  if (mergeBranch) {
+    if (created) {
+      throw new Error(`Branch ${branch} does not exist yet, so there is nothing to merge ${mergeBranch} into.`);
+    }
+    mergedSha = await readBranchSha(octokit, owner, repo, mergeBranch);
+    if (mergedSha === undefined) {
+      throw new Error(`Branch ${mergeBranch} does not exist.`);
+    }
+    await assertMergeKeepsBranchChanges(octokit, owner, repo, mergeBranch, branch, files, headers);
+  }
+
+  // A merge starts from the merged branch's tree; every change of this branch comes from files.
+  const { data: parent } = await octokit.rest.git.getCommit({ owner, repo, commit_sha: mergedSha ?? parentSha, headers });
   const modes = await readExistingModes(octokit, owner, repo, parent.tree.sha, files.map((file) => file.path), headers);
   for (const file of files) {
-    if (file.delete && !modes.get(file.path)) {
+    if (file.delete && !modes.get(file.path) && !mergedSha) {
       throw new Error(`${file.path} cannot be deleted: it does not exist in the commit it would change.`);
     }
   }
+  const treeFiles = mergedSha ? files.filter((file) => !file.delete || modes.get(file.path)) : files;
   const { data: tree } = await octokit.rest.git.createTree({
     owner,
     repo,
     base_tree: parent.tree.sha,
-    tree: files.map((file) => {
+    tree: treeFiles.map((file) => {
       const mode = modes.get(file.path) ?? '100644';
       return file.delete
         ? { path: file.path, mode, type: 'blob' as const, sha: null }
@@ -212,11 +234,42 @@ export async function pushAgentBranchFiles(octokit: Octokit, input: PushAgentBra
     }),
     headers
   });
-  const { data: commit } = await octokit.rest.git.createCommit({ owner, repo, message, tree: tree.sha, parents: [parentSha], headers });
+  const { data: commit } = await octokit.rest.git.createCommit({ owner, repo, message, tree: tree.sha, parents: mergedSha ? [parentSha, mergedSha] : [parentSha], headers });
   if (created) {
     await octokit.rest.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha, headers });
   } else {
     await octokit.rest.git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: false, headers });
   }
-  return { branch, commitSha: commit.sha, parentSha, created, files: files.length };
+  return { branch, commitSha: commit.sha, parentSha, ...(mergedSha ? { mergedSha } : {}), created, files: files.length };
+}
+
+/**
+ * Refuses a merge whose files leave out a file the branch changes against the merged branch:
+ * since the merge starts from the merged branch's tree, a left-out change would be silently lost.
+ */
+async function assertMergeKeepsBranchChanges(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  mergeBranch: string,
+  branch: string,
+  files: AgentBranchFile[],
+  headers: Record<string, string>
+): Promise<void> {
+  const { data } = await octokit.rest.repos.compareCommitsWithBasehead({
+    owner,
+    repo,
+    basehead: `${mergeBranch}...${branch}`,
+    per_page: 100,
+    headers
+  });
+  const changed = (data.files ?? []).map((file) => file.filename);
+  if (changed.length >= 300) {
+    throw new Error(`${branch} changes too many files against ${mergeBranch} to merge it this way.`);
+  }
+  const listed = new Set(files.map((file) => file.path));
+  const missing = changed.filter((path) => !listed.has(path));
+  if (missing.length > 0) {
+    throw new Error(`A merge of ${mergeBranch} must list the merged content of every file ${branch} changes; missing: ${missing.slice(0, 20).join(', ')}.`);
+  }
 }

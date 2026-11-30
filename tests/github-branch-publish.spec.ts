@@ -11,12 +11,19 @@ interface FakeTreeEntry { path: string; mode: string; type: string; sha: string 
 function fakeOctokit(options: {
   refs: Record<string, string>;
   trees: Record<string, FakeTreeEntry[]>;
+  compareFiles?: string[];
 }) {
   const calls: { name: string; args: Record<string, unknown> }[] = [];
   const record = (name: string, args: Record<string, unknown>) => calls.push({ name, args });
   const notFound = () => Object.assign(new Error('Not Found'), { status: 404 });
   const octokit = {
     rest: {
+      repos: {
+        compareCommitsWithBasehead: async (args: Record<string, unknown>) => {
+          record('compare', args);
+          return { data: { files: (options.compareFiles ?? []).map((filename) => ({ filename })) } };
+        }
+      },
       git: {
         getRef: async (args: { ref: string }) => {
           record('getRef', args);
@@ -177,4 +184,34 @@ test('a missing branch needs an existing baseBranch, and a message is required',
   await assert.rejects(pushAgentBranchFiles(octokit, input), /give baseBranch/);
   await assert.rejects(pushAgentBranchFiles(octokit, { ...input, baseBranch: 'main' }), /Base branch main does not exist/);
   await assert.rejects(pushAgentBranchFiles(octokit, { ...input, message: '  ' }), /message is required/);
+});
+
+test('a merge commit starts from the merged branch and must carry every change of the branch', async () => {
+  const { octokit, calls } = fakeOctokit({
+    refs: { 'agent/issue-12': 'head-sha', '4.9.x': 'base-sha' },
+    trees: { 'tree-of-base-sha': ROOT_TREE },
+    compareFiles: ['README.md', 'src/Fix.java']
+  });
+  const result = await pushAgentBranchFiles(octokit, {
+    owner: 'o', repo: 'r', branch: 'agent/issue-12', mergeBranch: '4.9.x', message: 'Merge 4.9.x',
+    files: [{ path: 'README.md', content: 'merged' }, { path: 'src/Fix.java', content: 'fix' }, { path: 'gone.txt', delete: true }]
+  });
+  assert.equal(result.mergedSha, 'base-sha');
+  assert.equal(calls.find((call) => call.name === 'compare')!.args.basehead, '4.9.x...agent/issue-12');
+  assert.equal(calls.find((call) => call.name === 'createTree')!.args.base_tree, 'tree-of-base-sha');
+  // A delete of a file the merged branch no longer has is dropped, not refused.
+  assert.deepEqual((calls.find((call) => call.name === 'createTree')!.args.tree as { path: string }[]).map((entry) => entry.path), ['README.md', 'src/Fix.java']);
+  assert.deepEqual(calls.find((call) => call.name === 'createCommit')!.args.parents, ['head-sha', 'base-sha']);
+  assert.equal(calls.find((call) => call.name === 'updateRef')!.args.force, false);
+
+  const missing = fakeOctokit({ refs: { 'agent/issue-12': 'head-sha', '4.9.x': 'base-sha' }, trees: {}, compareFiles: ['README.md', 'src/Fix.java'] });
+  await assert.rejects(pushAgentBranchFiles(missing.octokit, {
+    owner: 'o', repo: 'r', branch: 'agent/issue-12', mergeBranch: '4.9.x', message: 'm', files: [{ path: 'README.md', content: 'x' }]
+  }), /missing: src\/Fix.java/);
+  assert.ok(!missing.calls.some((call) => ['createTree', 'createCommit', 'updateRef'].includes(call.name)));
+
+  const fresh = fakeOctokit({ refs: { '4.9.x': 'base-sha' }, trees: {} });
+  await assert.rejects(pushAgentBranchFiles(fresh.octokit, {
+    owner: 'o', repo: 'r', branch: 'agent/new', baseBranch: '4.9.x', mergeBranch: '4.9.x', message: 'm', files: [{ path: 'a', content: 'a' }]
+  }), /nothing to merge/);
 });
