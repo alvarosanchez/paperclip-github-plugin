@@ -5143,6 +5143,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         branch: typeof input.branch === 'string' ? input.branch : '',
         baseBranch: normalizeOptionalToolString(input.baseBranch),
         expectedHeadSha: normalizeOptionalToolString(input.expectedHeadSha),
+        mergeBranch: normalizeOptionalToolString(input.mergeBranch),
         message: typeof input.message === 'string' ? input.message : '',
         files: input.files as never,
         branchPrefix: await resolveAgentBranchPrefix(runCtx.companyId)

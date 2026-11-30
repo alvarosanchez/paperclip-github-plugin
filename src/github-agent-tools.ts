@@ -842,6 +842,10 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
           type: 'string',
           description: 'When given, the push is refused unless the branch is still at this commit, so a concurrent push is not overwritten.'
         },
+        mergeBranch: {
+          type: 'string',
+          description: 'Makes the commit a merge of this branch (such as the pull request base) into the existing branch, for a pull request that conflicts or is behind. The commit is mergeBranch plus files, so files must hold the merged content of every file the branch changes against mergeBranch; the push is refused when one is missing.'
+        },
         message: {
           type: 'string',
           minLength: 1,
