@@ -102,6 +102,12 @@ export const manifest: PaperclipPluginManifestV1 = {
           type: 'array',
           items: { type: 'object' }
         }
+      },
+      githubIssueFieldsByCompanyId: {
+        type: 'object',
+        title: 'GitHub Issue Fields',
+        description: 'Company id to the mapping from type and status labels to GitHub issue Type and Status, kept in step on webhook events.',
+        additionalProperties: { type: 'object' }
       }
     }
   },

@@ -8,6 +8,13 @@ import { Octokit } from '@octokit/rest';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
 import { getGitHubAgentToolDeclaration, GITHUB_AGENT_BRANCH_PREFIX } from './github-agent-tools.ts';
 import { approveForkPullRequestWorkflows } from './github-fork-ci.ts';
+import {
+  applyGitHubIssueFieldWork,
+  describeGitHubIssueFieldWork,
+  normalizeGitHubIssueFieldSyncByCompanyId,
+  type GitHubIssueFieldSync,
+  type GitHubIssueFieldSyncByCompanyId
+} from './github-issue-fields.ts';
 import { assertAgentBranch, getAgentBranchPrefix, pushAgentBranchFiles } from './github-branch-publish.ts';
 import { getSandboxRun, isFullCommitSha, normalizeSandboxRunInput, normalizeSandboxRunnerUrl, normalizeSandboxWait, startSandboxRun, type SandboxRunResult } from './sandbox-runner.ts';
 import {
@@ -175,6 +182,7 @@ interface GitHubSyncConfig {
   githubAppPrivateKeyRefs?: GitHubTokenRefs;
   githubWebhookSecretRefs?: GitHubTokenRefs;
   githubEventRoutesByCompanyId?: GitHubEventRoutesByCompanyId;
+  githubIssueFieldsByCompanyId?: GitHubIssueFieldSyncByCompanyId;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   githubToken?: string;
@@ -1502,6 +1510,7 @@ interface GitHubWebhookCompany {
   companyId: string;
   appSlug?: string;
   routes: GitHubEventRoute[];
+  issueFields?: GitHubIssueFieldSync;
 }
 
 /**
@@ -1558,7 +1567,8 @@ async function resolveVerifiedGitHubWebhookCompanies(
       companies.push({
         companyId,
         ...(app.slug ? { appSlug: app.slug } : {}),
-        routes: config.githubEventRoutesByCompanyId?.[companyId] ?? []
+        routes: config.githubEventRoutesByCompanyId?.[companyId] ?? [],
+        ...(config.githubIssueFieldsByCompanyId?.[companyId] ? { issueFields: config.githubIssueFieldsByCompanyId[companyId] } : {})
       });
     }
   }
@@ -1701,6 +1711,37 @@ async function addGitHubRouteLabels(
   }
 }
 
+/**
+ * Mirrors type and status labels into GitHub's issue Type and Status fields. A failure is logged
+ * and never fails the delivery: the labels, which the routes read, are already right.
+ */
+async function syncGitHubIssueFields(
+  ctx: PluginSetupContext,
+  companyId: string,
+  sync: GitHubIssueFieldSync,
+  event: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const work = describeGitHubIssueFieldWork(sync, event, payload);
+  if (!work) {
+    return;
+  }
+  try {
+    const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_issue_fields' });
+    const changes = await applyGitHubIssueFieldWork(octokit, sync, work);
+    if (changes.length > 0) {
+      ctx.logger.info('GitHub issue fields updated from labels.', { companyId, repository: work.repository, changes });
+    }
+  } catch (error) {
+    ctx.logger.warn('GitHub issue fields could not be updated.', {
+      companyId,
+      repository: work.repository,
+      issues: work.statusIssues,
+      error: getErrorMessage(error)
+    });
+  }
+}
+
 async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhookInput): Promise<void> {
   if (input.endpointKey !== GITHUB_WEBHOOK_ENDPOINT_KEY) {
     throw new Error(`Unknown webhook endpoint "${input.endpointKey}".`);
@@ -1750,6 +1791,9 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
 
   const failures: string[] = [];
   for (const company of companies) {
+    if (company.issueFields && !ci) {
+      await syncGitHubIssueFields(ctx, company.companyId, company.issueFields, headers.event, payload);
+    }
     const ciRouteEvent = ci ? (isGitHubCiApprovalRequest(ci) ? 'ci_approval_requested' : 'ci_completed') : undefined;
     const routes = company.routes.filter((route) => (ciRouteEvent
       ? route.event === ciRouteEvent
@@ -2153,6 +2197,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubAppPrivateKeyRefs = normalizeGitHubTokenRefs(record.githubAppPrivateKeyRefs);
   const githubWebhookSecretRefs = normalizeGitHubTokenRefs(record.githubWebhookSecretRefs);
   const githubEventRoutesByCompanyId = normalizeGitHubEventRoutesByCompanyId(record.githubEventRoutesByCompanyId);
+  const githubIssueFieldsByCompanyId = normalizeGitHubIssueFieldSyncByCompanyId(record.githubIssueFieldsByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
   const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
     ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
@@ -2167,6 +2212,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
     ...(githubWebhookSecretRefs ? { githubWebhookSecretRefs } : {}),
     ...(githubEventRoutesByCompanyId ? { githubEventRoutesByCompanyId } : {}),
+    ...(githubIssueFieldsByCompanyId ? { githubIssueFieldsByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(githubToken ? { githubToken } : {}),

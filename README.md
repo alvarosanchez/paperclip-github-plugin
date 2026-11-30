@@ -99,6 +99,30 @@ Wake issues have the origin `plugin:paperclip-github-plugin:operation:wake`, whi
 
 Every delivery's signature is checked against the company's webhook secret before anything in it is used, and only deliveries from the company's App installation are accepted. A delivery carries no company context, so the worker reads each company's own config to find the one that owns the installation. The App's own activity never wakes an agent. A redelivery, or several CI suites finishing on one commit, wakes each route once. A delivery with a bad signature is rejected and shows as failed in the App's delivery log.
 
+### Issue Type and Status
+
+`githubIssueFieldsByCompanyId` keeps GitHub's built-in issue Type and Status in step with labels, with no agent run. Labels stay the source of truth: the fields only mirror them.
+
+```json
+{
+  "repositories": ["micronaut-projects/*"],
+  "typeByLabel": { "type: bug": "Bug", "type: enhancement": "Feature", "type: docs": "Task" },
+  "statusByLabel": [
+    { "label": "status: in progress", "status": "In progress" },
+    { "label": "status: acknowledged", "status": "Todo" }
+  ],
+  "defaultStatus": "Backlog",
+  "pullRequestStatus": "In review"
+}
+```
+
+- A type label added to an open issue sets its Type, and so does one it was opened with when it has no Type.
+- A status label added or removed works the Status out again: the first `statusByLabel` entry the issue carries wins, else `defaultStatus`. A new issue gets a Status only when it has none.
+- An open, non-draft pull request whose body closes the issue (`Fixes #12`) moves it to `pullRequestStatus`. The pull request event decides, since GitHub links closing references only for pull requests to the default branch; on later label events an issue in review stays there. When the pull request closes unmerged or turns draft, the Status follows the labels again.
+- Only open statuses are set, so the sync never closes or reopens an issue, and closed issues are left to GitHub. `skipPrivateRepositories` works as on routes. A failure is logged and never fails the delivery.
+
+The App needs *Issues* read and write and the *Issues* and *Pull requests* events.
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.
