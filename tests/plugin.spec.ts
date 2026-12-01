@@ -2041,7 +2041,7 @@ test('submit_pull_request_review posts a comment review with inline comments and
 });
 
 
-test('submit_pull_request_review refuses to approve', async () => {
+test('submit_pull_request_review refuses an approval without the reviewed commit', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   let calledGitHub = false;
@@ -2061,8 +2061,52 @@ test('submit_pull_request_review refuses to approve', async () => {
       projectId: 'project-1'
     });
 
-    assert.match(String(result.error), /cannot approve/i);
+    assert.match(String(result.error), /APPROVE requires commitId/);
     assert.equal(calledGitHub, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('submit_pull_request_review approves the reviewed commit', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let reviewRequestBody: Record<string, unknown> | null = null;
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7/reviews' && init?.method === 'POST') {
+      reviewRequestBody = getJsonRequestBody(init);
+      return jsonResponse({
+        id: 100,
+        state: 'APPROVED',
+        html_url: 'https://github.com/paperclipai/example-repo/pull/7#pullrequestreview-100',
+        commit_id: 'abc123',
+        user: { login: 'cliponaut[bot]' },
+        submitted_at: '2026-12-01T10:00:00Z'
+      });
+    }
+
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('submit_pull_request_review', {
+      repository: 'https://github.com/paperclipai/example-repo',
+      pullRequestNumber: 7,
+      event: 'APPROVE',
+      commitId: 'abc123',
+      body: 'Risk tier T0 · 0 blocking, 0 non-blocking'
+    }, {
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+
+    assert.ok(!result.error, result.error);
+    const body = reviewRequestBody as unknown as Record<string, unknown>;
+    assert.equal(body.event, 'APPROVE');
+    assert.equal(body.commit_id, 'abc123');
+    assert.match(String(result.content), /approving review/);
   } finally {
     globalThis.fetch = originalFetch;
   }

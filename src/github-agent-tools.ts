@@ -492,7 +492,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'submit_pull_request_review',
     displayName: 'Submit Pull Request Review',
-    description: 'Submit a pull request review as COMMENT or REQUEST_CHANGES, optionally with inline comments on changed lines. Approving is not supported: approval stays with human reviewers. Provide only the human-facing body.',
+    description: 'Submit a pull request review as COMMENT, REQUEST_CHANGES or APPROVE, optionally with inline comments on changed lines. APPROVE requires commitId, so the approval applies only to the commit that was reviewed. GitHub refuses an approval of a pull request opened by the same identity. Provide only the human-facing body.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -503,8 +503,8 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         pullRequestNumber: pullRequestNumberProperty,
         event: {
           type: 'string',
-          enum: ['COMMENT', 'REQUEST_CHANGES'],
-          description: 'Review verdict. Defaults to COMMENT. APPROVE is deliberately not accepted.'
+          enum: ['COMMENT', 'REQUEST_CHANGES', 'APPROVE'],
+          description: 'Review verdict. Defaults to COMMENT. APPROVE requires commitId.'
         },
         body: {
           type: 'string',
