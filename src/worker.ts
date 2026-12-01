@@ -3938,7 +3938,7 @@ function prepareOptionalAgentBody(body: string): string | undefined {
   return stripAiAuthorshipFooter(body).trim() || undefined;
 }
 
-type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES';
+type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES' | 'APPROVE';
 
 interface PullRequestReviewCommentInput {
   path: string;
@@ -3951,19 +3951,16 @@ interface PullRequestReviewCommentInput {
 
 const PULL_REQUEST_REVIEW_MAX_INLINE_COMMENTS = 50;
 
-/** Agents may comment or request changes, never approve: approval stays with human reviewers. */
+/** Agents may comment, request changes or approve; an approval must name the reviewed commit. */
 function normalizePullRequestReviewEvent(value: unknown): PullRequestReviewEvent {
   if (value === undefined || value === null || value === '') {
     return 'COMMENT';
   }
   const normalized = typeof value === 'string' ? value.trim().toUpperCase() : '';
-  if (normalized === 'COMMENT' || normalized === 'REQUEST_CHANGES') {
+  if (normalized === 'COMMENT' || normalized === 'REQUEST_CHANGES' || normalized === 'APPROVE') {
     return normalized;
   }
-  if (normalized === 'APPROVE') {
-    throw new Error('Agents cannot approve pull requests. Use COMMENT or REQUEST_CHANGES; approval stays with human reviewers.');
-  }
-  throw new Error('event must be COMMENT or REQUEST_CHANGES.');
+  throw new Error('event must be COMMENT, REQUEST_CHANGES or APPROVE.');
 }
 
 function normalizeReviewCommentSide(value: unknown, fallback: 'LEFT' | 'RIGHT'): 'LEFT' | 'RIGHT' {
@@ -5841,6 +5838,9 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const comments = normalizePullRequestReviewComments(input.comments);
       const body = prepareAgentBody(String(input.body ?? ''));
       const commitId = normalizeOptionalToolString(input.commitId);
+      if (event === 'APPROVE' && !commitId) {
+        throw new Error('APPROVE requires commitId, the head commit that was reviewed.');
+      }
       const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'submit_pull_request_review', target.repository);
       const response = await octokit.rest.pulls.createReview({
@@ -5857,7 +5857,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       });
 
       return buildToolSuccessResult(
-        `Submitted a ${event === 'REQUEST_CHANGES' ? 'changes-requested' : 'comment'} review on pull request #${target.pullRequestNumber}${comments.length > 0 ? ` with ${comments.length} inline comment${comments.length === 1 ? '' : 's'}` : ''}.`,
+        `Submitted a ${event === 'REQUEST_CHANGES' ? 'changes-requested' : event === 'APPROVE' ? 'approving' : 'comment'} review on pull request #${target.pullRequestNumber}${comments.length > 0 ? ` with ${comments.length} inline comment${comments.length === 1 ? '' : 's'}` : ''}.`,
         {
           repository: target.repository.url,
           pullRequestNumber: target.pullRequestNumber,
