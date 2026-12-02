@@ -306,7 +306,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'get_pull_request',
     displayName: 'Get Pull Request',
-    description: 'Read one pull request with branch metadata, labels, review summary, and merge readiness.',
+    description: 'Read one pull request with branch metadata, whether it comes from a fork, labels, requested reviewers and teams, the people whose latest review approves it, and merge readiness.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
