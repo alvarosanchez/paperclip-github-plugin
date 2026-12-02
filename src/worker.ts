@@ -3317,6 +3317,28 @@ function normalizeToolPositiveInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
+/**
+ * The people whose latest approving or change-requesting review approves, in review order.
+ * Comment-only reviews do not change a reviewer's stand; dismissed reviews withdraw it; bots are left out.
+ */
+export function listPeopleWhoApprove(
+  reviews: Array<{ state?: string | null; user?: { login?: string | null; type?: string | null } | null }>
+): string[] {
+  const stands = new Map<string, string>();
+  for (const review of reviews) {
+    const login = review.user?.login;
+    if (!login || review.user?.type === 'Bot') {
+      continue;
+    }
+    const state = review.state ?? '';
+    if (state === 'APPROVED' || state === 'CHANGES_REQUESTED' || state === 'DISMISSED') {
+      stands.delete(login);
+      stands.set(login, state);
+    }
+  }
+  return [...stands].filter(([, state]) => state === 'APPROVED').map(([login]) => login);
+}
+
 function normalizeToolStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) {
     return [];
@@ -5044,6 +5066,16 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         target.pullRequestNumber,
         new Map()
       );
+      const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
+        owner: target.repository.owner,
+        repo: target.repository.repo,
+        pull_number: target.pullRequestNumber,
+        per_page: 100,
+        headers: {
+          'X-GitHub-Api-Version': GITHUB_API_VERSION
+        }
+      });
+      const headRepository = response.data.head.repo?.full_name ?? undefined;
 
       return buildToolSuccessResult(
         `Loaded pull request #${response.data.number} from ${formatRepositoryLabel(target.repository)}.`,
@@ -5061,9 +5093,12 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
             mergeableState: response.data.mergeable_state,
             headRefName: response.data.head.ref,
             headSha: response.data.head.sha,
+            headRepository,
+            fromFork: headRepository?.toLowerCase() !== response.data.base.repo?.full_name?.toLowerCase(),
             baseRefName: response.data.base.ref,
             authorLogin: response.data.user?.login ?? undefined,
             labels: (response.data.labels ?? []).map((label) => label.name).filter(Boolean),
+            approvedBy: listPeopleWhoApprove(reviews),
             requestedReviewers: (response.data.requested_reviewers ?? []).map((reviewer) => reviewer?.login ?? '').filter(Boolean),
             requestedTeams: (response.data.requested_teams ?? []).map((team) => team?.slug ?? '').filter(Boolean),
             ciState: snapshot.ciState,

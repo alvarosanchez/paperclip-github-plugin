@@ -4329,7 +4329,7 @@ test('memory tools share notes across agents of a company and keep companies apa
   assert.equal(remaining.content, '- [company] Review style: Be brief.');
 });
 
-test('get_pull_request returns the pull request labels', async () => {
+test('get_pull_request returns the labels, whether the pull request comes from a fork, and who approves it', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
@@ -4362,9 +4362,20 @@ test('get_pull_request returns the pull request labels', async () => {
         node_id: 'PR_node',
         user: { login: 'octocat' },
         labels: [{ name: 'risk-tier: T1' }, { name: 'type: bug' }],
-        head: { ref: 'feature/fix-importer', sha: 'abc123' },
-        base: { ref: 'main' }
+        head: { ref: 'feature/fix-importer', sha: 'abc123', repo: { full_name: 'octocat/example-repo' } },
+        base: { ref: 'main', repo: { full_name: 'paperclipai/example-repo' } }
       });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7/reviews') {
+      return jsonResponse([
+        { state: 'APPROVED', user: { login: 'cliponaut[bot]', type: 'Bot' } },
+        { state: 'APPROVED', user: { login: 'alice', type: 'User' } },
+        { state: 'COMMENTED', user: { login: 'alice', type: 'User' } },
+        { state: 'APPROVED', user: { login: 'bob', type: 'User' } },
+        { state: 'CHANGES_REQUESTED', user: { login: 'bob', type: 'User' } },
+        { state: 'APPROVED', user: { login: 'carol', type: 'User' } },
+        { state: 'DISMISSED', user: { login: 'carol', type: 'User' } }
+      ]);
     }
     throw new Error(`Unexpected GitHub request: ${url.toString()}`);
   };
@@ -4374,9 +4385,12 @@ test('get_pull_request returns the pull request labels', async () => {
       pullRequestNumber: 7
     }, { companyId: 'company-1', projectId: 'project-1' });
     assert.ok(!result.error, result.error);
-    const data = result.data as { pullRequest: { labels: string[]; headSha: string } };
+    const data = result.data as { pullRequest: { labels: string[]; headSha: string; headRepository: string; fromFork: boolean; approvedBy: string[] } };
     assert.deepEqual(data.pullRequest.labels, ['risk-tier: T1', 'type: bug']);
     assert.equal(data.pullRequest.headSha, 'abc123');
+    assert.equal(data.pullRequest.headRepository, 'octocat/example-repo');
+    assert.equal(data.pullRequest.fromFork, true);
+    assert.deepEqual(data.pullRequest.approvedBy, ['alice']);
   } finally {
     globalThis.fetch = originalFetch;
   }
