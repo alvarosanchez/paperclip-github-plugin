@@ -210,12 +210,12 @@ interface GitHubWebhookSettingsData {
 
 const GITHUB_EVENT_ROUTES_EXAMPLE = `[
   {
-    "id": "first-pass-review",
+    "id": "ai-review",
     "event": "ci_completed",
     "agentId": "<reviewer agent id>",
     "repositories": ["micronaut-projects/*"],
     "excludedLabels": ["risk-tier: t0"],
-    "instructions": "Run the AI first pass on this pull request."
+    "instructions": "Run the AI review on this pull request."
   }
 ]`;
 

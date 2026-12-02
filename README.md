@@ -60,12 +60,12 @@ In **GitHub App events**:
 ```json
 [
   {
-    "id": "first-pass-review",
+    "id": "ai-review",
     "event": "ci_completed",
     "agentId": "<reviewer agent id>",
     "repositories": ["micronaut-projects/*"],
     "excludedLabels": ["risk-tier: t0"],
-    "instructions": "Run the AI first pass on this pull request."
+    "instructions": "Run the AI review on this pull request."
   },
   { "id": "triage", "event": "issues", "agentId": "<triage agent id>", "authorTrust": "maintainer" },
   { "id": "fix", "event": "issues", "agentId": "<engineer agent id>", "handoffLabels": ["status: validated"] },
@@ -170,7 +170,7 @@ Every tool that targets an issue or pull request takes `repository` (`owner/repo
 
 - **AI authorship.** Everything the agents write is posted as the GitHub App's bot account, which already shows it was not written by a person, so the plugin adds no AI footer. When an agent edits a body that still carries a footer from an earlier version, the footer is dropped. `llmModel` is still accepted and ignored.
 - **Reviews.** `submit_pull_request_review` submits one review with up to 50 inline comments (`path`, `line`, optional `side`, and `startLine` for a range). The verdict is `COMMENT` (default), `REQUEST_CHANGES` or `APPROVE`. An approval needs `commitId`, so it applies only to the commit the agent reviewed, and GitHub refuses one on a pull request the same App opened. Branch protection and review policies decide whether the App's approval counts.
-- **Check runs gate merges.** `create_check_run` attaches a named check, such as `AI first pass`, to the pull request head (or an explicit `headSha`). `update_check_run` moves it to `in_progress` or completes it with a conclusion and a `title`/`summary`. Branch rules can require the check. GitHub only lets Apps write check runs.
+- **Check runs gate merges.** `create_check_run` attaches a named check, such as `AI review`, to the pull request head (or an explicit `headSha`). `update_check_run` moves it to `in_progress` or completes it with a conclusion and a `title`/`summary`. Branch rules can require the check. GitHub only lets Apps write check runs.
 - **Labels.** `add_pull_request_labels` and `remove_pull_request_labels` change only the named labels; removing a label the pull request does not have is reported in `notPresent`. `update_pull_request` replaces the whole set.
 - **Issue state.** `update_issue` accepts GitHub's `stateReason` values `completed`, `not_planned`, `duplicate` and `reopened`. Duplicate closure needs `duplicateIssueNumber`, which the worker resolves to GitHub's id. GitHub only applies a reason while changing state.
 - **Reviewer routing.** `get_issue` returns the `author`, all `participants` (author and commenters, with their repository association) and `reviewerCandidates` (non-bot owners, members and collaborators among them).
