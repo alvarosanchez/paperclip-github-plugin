@@ -28,6 +28,7 @@ import {
   GITHUB_WEBHOOK_ENDPOINT_KEY,
   isGitHubCiFinished,
   matchGitHubEventRoutes,
+  mentionsGitHubApp,
   normalizeGitHubEventRoutesLenient,
   readGitHubWebhookHeaders,
   renderGitHubEventPrompt,
@@ -1450,7 +1451,7 @@ async function canGitHubSenderWrite(
     return [data.permission, (data as { role_name?: string }).role_name]
       .some((value) => GITHUB_WRITE_PERMISSIONS.has(String(value ?? '').toLowerCase()));
   } catch (error) {
-    ctx.logger.warn('A GitHub label sender\'s permission could not be read; the handoff is skipped.', {
+    ctx.logger.warn('A GitHub sender\'s permission could not be read; the handoff or mention is skipped.', {
       companyId,
       repository: repositoryName,
       sender: login,
@@ -1826,7 +1827,15 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
         ? await canGitHubSenderWrite(ctx, company.companyId, subject.repository, subject.senderLogin)
         : undefined;
 
-      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug, senderCanWrite })) {
+      // A mention wakes an agent only when its author can write to the repository.
+      const needsCommenterCheck = Boolean(subject.comment?.authorLogin)
+        && routes.some((route) => route.requireMention && route.event === subject.event)
+        && mentionsGitHubApp(subject.comment?.body ?? '', company.appSlug);
+      const commenterCanWrite = needsCommenterCheck
+        ? await canGitHubSenderWrite(ctx, company.companyId, subject.repository, subject.comment?.authorLogin)
+        : undefined;
+
+      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug, senderCanWrite, commenterCanWrite })) {
         const key = `${company.companyId}|${getGitHubWakeDedupeKey(route, subject, headers.deliveryId || input.requestId)}`;
         if (!await claimGitHubWebhookWake(ctx, key)) {
           continue;

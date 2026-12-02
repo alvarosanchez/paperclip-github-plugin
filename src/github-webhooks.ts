@@ -543,7 +543,7 @@ function matchesRepository(patterns: string[], repository: string): boolean {
   return patterns.some((pattern) => pattern === repository || pattern === `${owner}/*`);
 }
 
-function mentionsApp(body: string, appSlug: string | undefined): boolean {
+export function mentionsGitHubApp(body: string, appSlug: string | undefined): boolean {
   if (!appSlug) {
     return false;
   }
@@ -559,6 +559,11 @@ export interface GitHubRouteMatchContext {
    * and the worker looks it up only for them; unknown counts as no.
    */
   senderCanWrite?: boolean;
+  /**
+   * Whether the comment's author has write access to the repository. Mention routes need it, and
+   * the worker looks it up only for comments that mention the App; unknown counts as no.
+   */
+  commenterCanWrite?: boolean;
 }
 
 /** Whether a route wakes on an added handoff label rather than on the event's usual actions. */
@@ -608,7 +613,9 @@ export function explainGitHubRouteMismatch(
   if (COMMENT_EVENTS.has(subject.event)) {
     const commentAuthor = subject.comment?.authorLogin?.toLowerCase();
     if (botLogin && commentAuthor === botLogin) return 'own_activity';
-    if (route.requireMention && !mentionsApp(subject.comment?.body ?? '', context.appSlug)) return 'no_mention';
+    if (route.requireMention && !mentionsGitHubApp(subject.comment?.body ?? '', context.appSlug)) return 'no_mention';
+    // Only people with write access may summon an agent; everyone else's mention is ignored.
+    if (route.requireMention && context.commenterCanWrite !== true) return 'mention_sender';
   }
 
   return undefined;

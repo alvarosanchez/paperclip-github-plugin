@@ -8,6 +8,7 @@ import {
   describeGitHubCiCompletion,
   describeGitHubEvent,
   explainGitHubRouteMismatch,
+  mentionsGitHubApp,
   getGitHubTrustLevel,
   getGitHubWakeDedupeKey,
   isGitHubHandoffRoute,
@@ -120,7 +121,7 @@ test('pull request routes skip drafts, bot authors, label filters and the App it
   assert.equal(mismatch(pullRequestPayload({ repository: { full_name: 'other/repo' } })), 'repository');
 });
 
-test('comment routes wake only on a mention of the App by someone else', () => {
+test('comment routes wake only on a mention of the App by someone else with write access', () => {
   const routes = normalizeGitHubEventRoutes([{ id: 'ask', event: 'issue_comment', agentId: 'agent-1' }]);
   const comment = (body: string, login = 'maintainer') => describeGitHubEvent('issue_comment', {
     action: 'created',
@@ -130,16 +131,28 @@ test('comment routes wake only on a mention of the App by someone else', () => {
     comment: { body, user: { login } }
   })!;
 
+  const writer = { appSlug: 'cliponaut', commenterCanWrite: true };
   assert.equal(comment('hi').kind, 'pull_request');
-  assert.equal(matchGitHubEventRoutes(routes, comment('@cliponaut please re-check'), { appSlug: 'cliponaut' }).length, 1);
-  assert.equal(matchGitHubEventRoutes(routes, comment('thanks @cliponaut[bot]!'), { appSlug: 'cliponaut' }).length, 1);
-  assert.equal(matchGitHubEventRoutes(routes, comment('cc @cliponautx'), { appSlug: 'cliponaut' }).length, 0);
-  assert.equal(matchGitHubEventRoutes(routes, comment('no mention'), { appSlug: 'cliponaut' }).length, 0);
+  assert.equal(matchGitHubEventRoutes(routes, comment('@cliponaut please re-check'), writer).length, 1);
+  assert.equal(matchGitHubEventRoutes(routes, comment('thanks @cliponaut[bot]!'), writer).length, 1);
+  assert.equal(matchGitHubEventRoutes(routes, comment('cc @cliponautx'), writer).length, 0);
+  assert.equal(matchGitHubEventRoutes(routes, comment('no mention'), writer).length, 0);
   assert.equal(
-    matchGitHubEventRoutes(routes, comment('@cliponaut', 'cliponaut[bot]'), { appSlug: 'cliponaut' }).length,
+    matchGitHubEventRoutes(routes, comment('@cliponaut', 'cliponaut[bot]'), writer).length,
     0,
     'the App never wakes itself'
   );
+  assert.equal(
+    explainGitHubRouteMismatch(routes[0], comment('@cliponaut please review', 'contributor'), { appSlug: 'cliponaut', commenterCanWrite: false }),
+    'mention_sender',
+    'a mention from someone without write access is ignored'
+  );
+  assert.equal(
+    explainGitHubRouteMismatch(routes[0], comment('@cliponaut please review'), { appSlug: 'cliponaut' }),
+    'mention_sender',
+    'unknown permission counts as no'
+  );
+  assert.equal(mentionsGitHubApp('ping @Cliponaut', 'cliponaut'), true);
 
   const everyComment = normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a', requireMention: false }]);
   assert.equal(matchGitHubEventRoutes(everyComment, comment('no mention'), { appSlug: 'cliponaut' }).length, 1);

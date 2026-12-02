@@ -3700,6 +3700,46 @@ test('A handoff label wakes the next agent when the App or a writer adds it, nev
   assert.match(invocations[0].prompt, /^Label added: status: validated by cliponaut\[bot\]$/m);
 });
 
+test('A mention of the App wakes an agent only when its author can write to the repository', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness([
+    { id: 'ask-reviewer', event: 'issue_comment', agentId: 'agent-reviewer' }
+  ]);
+  const permissions: Record<string, string> = { maintainer: 'maintain', contributor: 'read' };
+  const permissionLookups: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_webhook_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    const permission = /^\/repos\/paperclipai\/example-repo\/collaborators\/([^/]+)\/permission$/.exec(url.pathname);
+    if (permission) {
+      permissionLookups.push(permission[1]);
+      return jsonResponse({ permission: permissions[permission[1]] ?? 'none', role_name: permissions[permission[1]] ?? 'none' });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  let commentId = 0;
+  const comment = (login: string, body: string) => ({
+    action: 'created',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login },
+    issue: { number: 42, title: 'Fix', user: { login: 'contributor', type: 'User' }, author_association: 'CONTRIBUTOR', labels: [], pull_request: { url: 'x' } },
+    comment: { id: ++commentId, body, user: { login, type: 'User' }, author_association: login === 'maintainer' ? 'MEMBER' : 'CONTRIBUTOR' }
+  });
+  try {
+    await deliver('issue_comment', comment('contributor', '@cliponaut please review again'));
+    await deliver('issue_comment', comment('contributor', 'no mention here'));
+    await deliver('issue_comment', comment('maintainer', '@cliponaut please review again'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(invocations.map((wake) => wake.reason), ['github:issue_comment.created'], 'only the writer\'s mention wakes the agent');
+  assert.match(invocations[0].prompt, /^Comment by maintainer /m);
+  assert.deepEqual(permissionLookups, ['contributor', 'maintainer'], 'only comments that mention the App are looked up');
+});
+
 test('A route with addLabels labels the item it woke an agent for, once the wake succeeded', async () => {
   const { invocations, deliver } = await createGitHubWebhookHarness([
     { id: 'triage-maintainer-issue', event: 'issues', agentId: 'agent-triage', authorTrust: 'maintainer', handoffLabels: ['type: bug'], addLabels: ['status: acknowledged'] }
