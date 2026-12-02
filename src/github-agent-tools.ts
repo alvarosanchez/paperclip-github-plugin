@@ -563,7 +563,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'create_check_run',
     displayName: 'Create Check Run',
-    description: 'Create a GitHub check run on a pull request head commit, for example an "AI first pass" check that branch rules can require. Requires GitHub App authentication: GitHub does not let personal tokens write check runs.',
+    description: 'Create a GitHub check run on a pull request head commit, for example an "AI review" check that branch rules can require. Requires GitHub App authentication: GitHub does not let personal tokens write check runs.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -582,7 +582,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         name: {
           type: 'string',
           minLength: 1,
-          description: 'Check name shown on the pull request, such as "AI first pass".'
+          description: 'Check name shown on the pull request, such as "AI review".'
         },
         ...checkRunUpdateProperties
       }

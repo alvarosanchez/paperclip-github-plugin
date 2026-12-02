@@ -2128,7 +2128,7 @@ test('create_check_run attaches the check to the pull request head and update_ch
       createBody = getJsonRequestBody(init);
       return jsonResponse({
         id: 501,
-        name: 'AI first pass',
+        name: 'AI review',
         head_sha: 'feedface1234',
         status: 'in_progress',
         conclusion: null,
@@ -2139,7 +2139,7 @@ test('create_check_run attaches the check to the pull request head and update_ch
       updateBody = getJsonRequestBody(init);
       return jsonResponse({
         id: 501,
-        name: 'AI first pass',
+        name: 'AI review',
         head_sha: 'feedface1234',
         status: 'completed',
         conclusion: 'success',
@@ -2154,14 +2154,14 @@ test('create_check_run attaches the check to the pull request head and update_ch
     const created = await harness.executeTool('create_check_run', {
       repository: 'https://github.com/paperclipai/example-repo',
       pullRequestNumber: 7,
-      name: 'AI first pass',
+      name: 'AI review',
       status: 'in_progress'
     }, {
       companyId: 'company-1',
       projectId: 'project-1'
     });
     assert.ok(!created.error, created.error);
-    assert.deepEqual(createBody, { name: 'AI first pass', head_sha: 'feedface1234', status: 'in_progress' });
+    assert.deepEqual(createBody, { name: 'AI review', head_sha: 'feedface1234', status: 'in_progress' });
     assert.equal((created.data as { checkRun: { id: number } }).checkRun.id, 501);
 
     const updated = await harness.executeTool('update_check_run', {
@@ -2201,7 +2201,7 @@ test('create_check_run explains that personal tokens cannot write check runs', a
     const result = await harness.executeTool('create_check_run', {
       repository: 'https://github.com/paperclipai/example-repo',
       headSha: 'feedface1234',
-      name: 'AI first pass'
+      name: 'AI review'
     }, {
       companyId: 'company-1',
       projectId: 'project-1'
@@ -3566,7 +3566,7 @@ async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unkn
       githubWebhookSecretRefs: { 'company-1': { type: 'secret_ref', secretId: 'webhook-secret-ref' } },
       githubEventRoutesByCompanyId: {
         'company-1': [
-          { id: 'review', event: 'ci_completed', agentId: 'agent-reviewer', excludedLabels: ['risk-tier: T0'], instructions: 'Run the AI first pass.' },
+          { id: 'review', event: 'ci_completed', agentId: 'agent-reviewer', excludedLabels: ['risk-tier: T0'], instructions: 'Run the AI review.' },
           { id: 'triage', event: 'issues', agentId: 'agent-triage' },
           ...extraRoutes
         ]
@@ -3917,7 +3917,7 @@ test('GitHub CI webhooks wake the reviewer once when every other check on the PR
         check_runs: [
           { name: 'build', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } },
           { name: 'test', status: testRunStatus, conclusion: testRunStatus === 'completed' ? 'failure' : null, app: { slug: 'github-actions' } },
-          { name: 'AI first pass', status: 'queued', conclusion: null, app: { slug: 'cliponaut' } }
+          { name: 'AI review', status: 'queued', conclusion: null, app: { slug: 'cliponaut' } }
         ]
       });
     }
@@ -3959,7 +3959,7 @@ test('GitHub CI webhooks wake the reviewer once when every other check on the PR
     assert.equal(invocations[0].agentId, 'agent-reviewer');
     assert.match(invocations[0].prompt, /GitHub event: ci_completed\.completed/);
     assert.match(invocations[0].prompt, /CI: finished \(failure\)/);
-    assert.match(invocations[0].prompt, /Run the AI first pass\.\n\n---\nThis Paperclip issue tracks one GitHub wake\./);
+    assert.match(invocations[0].prompt, /Run the AI review\.\n\n---\nThis Paperclip issue tracks one GitHub wake\./);
 
     await deliver('check_suite', {
       ...ciPayload,
