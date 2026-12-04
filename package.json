@@ -39,12 +39,12 @@
   },
   "dependencies": {
     "@octokit/rest": "^22.0.1",
-    "@paperclipai/plugin-sdk": "^2026.831.1",
+    "@paperclipai/plugin-sdk": "^2026.1117.0",
     "react": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "24.13.5",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.3",
     "esbuild": "0.28.2",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
