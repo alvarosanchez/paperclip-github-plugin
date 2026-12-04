@@ -1939,7 +1939,8 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
     const routes = company.routes.filter((route) => (ciRouteEvent
       ? route.event === ciRouteEvent
       : route.event !== 'ci_completed' && route.event !== 'ci_approval_requested'));
-    if (routes.length === 0) {
+    // Events read only by the review automation, such as a check run that is not a finished CI run, wake no agent.
+    if (routes.length === 0 || (!ci && !directSubject)) {
       continue;
     }
 

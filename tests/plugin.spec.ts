@@ -4066,6 +4066,23 @@ test('A webhook burst resolves each secret once and skips deliveries no route ca
   assert.deepEqual(resolved, ['webhook-secret-ref', 'webhook-secret-ref'], 'a config change drops cached secrets');
 });
 
+test('Check run and status deliveries that are not a finished CI run are skipped without failing', async () => {
+  const { invocations, deliver } = await createGitHubWebhookHarness();
+  await deliver('check_run', {
+    action: 'created',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'github-actions[bot]' },
+    check_run: { name: 'build', status: 'queued', head_sha: 'feedface', pull_requests: [{ number: 7 }], app: { slug: 'github-actions' } }
+  });
+  await deliver('status', {
+    state: 'pending',
+    sha: 'feedface',
+    repository: { full_name: 'paperclipai/example-repo' },
+    sender: { login: 'ci-bot' }
+  });
+  assert.equal(invocations.length, 0);
+});
+
 test('GitHub wakes for different pull requests get their own hidden Paperclip issue', async () => {
   const { harness, invocations, deliver } = await createGitHubWebhookHarness();
   const prs: Record<number, string> = { 7: 'aaaaaaa1', 8: 'bbbbbbb2' };
