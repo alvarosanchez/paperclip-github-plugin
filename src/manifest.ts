@@ -108,6 +108,25 @@ export const manifest: PaperclipPluginManifestV1 = {
         title: 'GitHub Issue Fields',
         description: 'Company id to the mapping from type and status labels to GitHub issue Type and Status, kept in step on webhook events.',
         additionalProperties: { type: 'object' }
+      },
+      githubReviewAutomationByCompanyId: {
+        type: 'object',
+        title: 'GitHub Review Automation',
+        description: 'Company id to the review automation that runs the risk-tier script at a pinned commit on webhook events and posts its risk-tier and review-policy checks.',
+        additionalProperties: {
+          type: 'object',
+          properties: {
+            repositories: { type: 'array', items: { type: 'string' } },
+            mode: { enum: ['shadow', 'enforce'] },
+            scriptRepository: { type: 'string' },
+            scriptRef: { type: 'string', pattern: '^[0-9a-fA-F]{40}$' },
+            rulesRef: { type: 'string' },
+            typesafeApiKeyRef: COMPANY_SECRET_REF_VALUE_SCHEMA,
+            skipPrivateRepositories: { type: 'boolean' },
+            commands: { type: 'array', items: { enum: ['event', 'review', 'issue'] } }
+          },
+          required: ['repositories', 'scriptRef']
+        }
       }
     }
   },

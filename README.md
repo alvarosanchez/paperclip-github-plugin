@@ -124,6 +124,28 @@ Every delivery's signature is checked against the company's webhook secret befor
 
 The App needs *Issues* read and write and the *Issues* and *Pull requests* events.
 
+### Review automation
+
+`githubReviewAutomationByCompanyId` runs the review checks of the Micronaut project template from the App instead of from GitHub Actions. The template's `.github/scripts/risk-tier.py` stays the one source of the logic: the worker runs it with `python3` on webhook events and posts what it returns as the App's own check runs, `risk-tier` and `review-policy`.
+
+```json
+{
+  "repositories": ["micronaut-projects/*"],
+  "mode": "shadow",
+  "scriptRef": "<full commit SHA of micronaut-project-template>",
+  "rulesRef": "master",
+  "typesafeApiKeyRef": { "type": "secret_ref", "secretId": "<uuid>" }
+}
+```
+
+- The script runs at `scriptRef`, a full commit SHA, so a template merge runs no new code until the pin moves. The global rules come from `rulesRef`, and the repository's `.github/risk-tiers.toml` and CODEOWNERS from the pull request's base commit.
+- `event` (the risk tier) runs on pull request events as the workflow did: not on drafts, and on label events only for `risk-tier: `, `ai-use: `, `type: breaking` and `type: merge-up`. `review` (the review policy) runs on every pull request event, on reviews, and when checks or commit statuses of other apps finish on a head commit. `issue` runs on issues opened or edited and only logs its result. `commands` limits which run.
+- `shadow` mode (the default) changes no labels, asks nobody to review, and reports a failure as a neutral check titled "Shadow, would fail: …", so it cannot hold anything up. `enforce` labels, requests reviewers and fails the check.
+- Each run gets a fresh directory and only the variables the script reads: the installation token, the Jev key, and `RISK_TIER_ACTOR` set to the App's bot login. The script's state directory (`state.json`, Jev's last answer, and `labels.json`, the labels it set) is kept in company state per pull request or issue.
+- A burst of events on one pull request is folded into at most two runs, two pull requests run at a time, and a failure is logged and never fails the delivery.
+
+The worker needs `python3` 3.11 or later. The App needs *Checks* read and write, *Pull requests* and *Issues* read and write, *Contents* and *Commit statuses* read, and the *Pull request*, *Pull request review*, *Issues*, *Check suite*, *Check run* and *Status* events.
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.

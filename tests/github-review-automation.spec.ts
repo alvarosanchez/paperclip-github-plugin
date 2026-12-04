@@ -1,0 +1,270 @@
+import { strict as assert } from 'node:assert';
+import test from 'node:test';
+
+import {
+  buildGitHubReviewArguments,
+  clearGitHubReviewFileCache,
+  describeGitHubReviewWork,
+  GitHubReviewQueue,
+  normalizeGitHubReviewAutomationConfig,
+  readGitHubReviewOutcome,
+  resolveGitHubReviewHeadPullRequests,
+  runGitHubReviewJob,
+  runGitHubReviewScript,
+  shadowGitHubReviewOutcome,
+  type GitHubReviewOctokit,
+  type GitHubReviewRunInput
+} from '../src/github-review-automation.ts';
+
+const SHA = 'd1142b3b108d5cd32e233c1356b6281e0a1fcd7d';
+const config = normalizeGitHubReviewAutomationConfig({
+  repositories: ['micronaut-projects/*'],
+  scriptRef: SHA,
+  typesafeApiKeyRef: 'secret-1'
+})!;
+const repository = { full_name: 'micronaut-projects/micronaut-core', private: false };
+
+test('config needs repositories and a full commit SHA, and defaults to shadow mode', () => {
+  assert.equal(config.mode, 'shadow');
+  assert.equal(config.rulesRef, 'master');
+  assert.equal(config.scriptRepository, 'micronaut-projects/micronaut-project-template');
+  assert.deepEqual(config.commands, ['event', 'review', 'issue']);
+  assert.throws(() => normalizeGitHubReviewAutomationConfig({ repositories: ['micronaut-projects/*'], scriptRef: 'master' }), /full commit SHA/);
+  assert.throws(() => normalizeGitHubReviewAutomationConfig({ repositories: [], scriptRef: SHA }), /at least one/);
+  assert.equal(normalizeGitHubReviewAutomationConfig(undefined), undefined);
+  assert.equal(normalizeGitHubReviewAutomationConfig({
+    repositories: ['micronaut-projects/*'], scriptRef: SHA, typesafeApiKeyRef: { type: 'secret_ref', secretId: 'secret-2' }
+  })?.typesafeApiKeyRef, 'secret-2');
+});
+
+test('pull request events run the classification and the review policy, as the workflows did', () => {
+  const pullRequest = { number: 5, state: 'open', draft: false };
+  const opened = describeGitHubReviewWork(config, 'pull_request', { action: 'opened', repository, pull_request: pullRequest }, 'cliponaut');
+  assert.deepEqual(opened?.jobs.map((job) => job.command), ['event', 'review']);
+
+  const draft = describeGitHubReviewWork(config, 'pull_request', { action: 'opened', repository, pull_request: { ...pullRequest, draft: true } }, 'cliponaut');
+  assert.deepEqual(draft?.jobs.map((job) => job.command), ['review']);
+
+  const otherLabel = describeGitHubReviewWork(config, 'pull_request', {
+    action: 'labeled', repository, pull_request: pullRequest, label: { name: 'type: bug' }
+  }, 'cliponaut');
+  assert.deepEqual(otherLabel?.jobs.map((job) => job.command), ['review']);
+
+  for (const name of ['risk-tier: T1', 'ai-use: assisted', 'type: breaking', 'Type: Merge-Up']) {
+    const work = describeGitHubReviewWork(config, 'pull_request', { action: 'unlabeled', repository, pull_request: pullRequest, label: { name } }, 'cliponaut');
+    assert.deepEqual(work?.jobs.map((job) => job.command), ['event', 'review'], name);
+  }
+
+  assert.equal(describeGitHubReviewWork(config, 'pull_request', { action: 'closed', repository, pull_request: pullRequest }, 'cliponaut'), undefined);
+  assert.equal(describeGitHubReviewWork(config, 'pull_request', {
+    action: 'opened', repository: { full_name: 'other/repo' }, pull_request: pullRequest
+  }, 'cliponaut'), undefined);
+  assert.equal(describeGitHubReviewWork(config, 'pull_request', {
+    action: 'opened', repository: { ...repository, private: true }, pull_request: pullRequest
+  }, 'cliponaut'), undefined);
+});
+
+test('reviews, issues and finished checks of other apps are picked up; the App\'s own checks are not', () => {
+  assert.deepEqual(
+    describeGitHubReviewWork(config, 'pull_request_review', { action: 'submitted', repository, pull_request: { number: 5 } }, 'cliponaut')?.jobs,
+    [{ command: 'review', repository: repository.full_name, number: 5 }]
+  );
+  assert.equal(
+    describeGitHubReviewWork(config, 'issues', { action: 'opened', repository, issue: { number: 9 } }, 'cliponaut')?.jobs[0].command,
+    'issue'
+  );
+  const suite = describeGitHubReviewWork(config, 'check_suite', {
+    action: 'completed', repository, check_suite: { head_sha: 'abc', app: { slug: 'github-actions' }, pull_requests: [{ number: 5 }] }
+  }, 'cliponaut');
+  assert.deepEqual(suite?.head, { repository: repository.full_name, headSha: 'abc', pullRequestNumbers: [5] });
+  assert.equal(describeGitHubReviewWork(config, 'check_run', {
+    action: 'completed', repository, check_run: { head_sha: 'abc', app: { slug: 'cliponaut' }, pull_requests: [] }
+  }, 'cliponaut'), undefined);
+  assert.equal(describeGitHubReviewWork(config, 'status', { repository, sha: 'abc', state: 'pending' }, 'cliponaut'), undefined);
+  assert.deepEqual(describeGitHubReviewWork(config, 'status', { repository, sha: 'abc', state: 'success' }, 'cliponaut')?.head?.pullRequestNumbers, []);
+});
+
+test('the outcome comes from the result file, else from the exit code and the ::error line', () => {
+  assert.deepEqual(
+    readGitHubReviewOutcome('event', 1, JSON.stringify({ conclusion: 'failure', title: 'Declared risk tier too low', summary: 'S' }), '', ''),
+    { conclusion: 'failure', title: 'Declared risk tier too low', summary: 'S' }
+  );
+  const legacy = readGitHubReviewOutcome('review', 1, undefined, 'summary', '::error title=Missing reviews::T2 needs an owner');
+  assert.equal(legacy.conclusion, 'failure');
+  assert.equal(legacy.title, 'Missing reviews');
+  assert.equal(readGitHubReviewOutcome('review', 0, 'not json', '', '').conclusion, 'success');
+
+  const shadow = shadowGitHubReviewOutcome({ conclusion: 'failure', title: 'Missing reviews', summary: 'x' });
+  assert.equal(shadow.conclusion, 'neutral');
+  assert.match(shadow.title, /^Shadow, would fail: Missing reviews/);
+});
+
+test('shadow mode never changes labels or asks for reviewers', () => {
+  assert.ok(buildGitHubReviewArguments('event', 'shadow').includes('--dry-run'));
+  assert.ok(buildGitHubReviewArguments('issue', 'shadow').includes('--dry-run'));
+  assert.ok(!buildGitHubReviewArguments('review', 'shadow').includes('--request'));
+  assert.ok(!buildGitHubReviewArguments('event', 'enforce').includes('--dry-run'));
+  assert.ok(buildGitHubReviewArguments('review', 'enforce').includes('--request'));
+});
+
+// A stand-in for risk-tier.py: reports what it was given, and adds a label to the state's record.
+const FAKE_SCRIPT = `
+import json, os, sys
+state = os.environ["RISK_TIER_STATE"]
+labels_path = os.path.join(state, "labels.json")
+labels = json.load(open(labels_path)) if os.path.exists(labels_path) else []
+labels.append("risk-tier: T1")
+json.dump(labels, open(labels_path, "w"))
+seen = {
+  "args": sys.argv[1:],
+  "actor": os.environ.get("RISK_TIER_ACTOR"),
+  "key": os.environ.get("TYPESAFE_API_KEY"),
+  "secret_env": os.environ.get("SECRET_IN_WORKER"),
+  "rules": os.path.isfile(".github/risk-tiers.toml"),
+  "state_json": open(os.path.join(state, "state.json")).read() if os.path.exists(os.path.join(state, "state.json")) else None,
+  "number": json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]["number"],
+}
+json.dump({"conclusion": "failure", "title": "Missing reviews", "summary": json.dumps(seen)}, open(os.environ["RISK_TIER_RESULT"], "w"))
+sys.exit(1)
+`;
+
+test('the script runs with only the variables it reads, and its whole state directory is kept', async () => {
+  process.env.SECRET_IN_WORKER = 'leak';
+  try {
+    const input: GitHubReviewRunInput = {
+      command: 'review',
+      mode: 'enforce',
+      script: FAKE_SCRIPT,
+      globalRules: '',
+      baseFiles: { '.github/risk-tiers.toml': '', '../escape.toml': 'x' },
+      event: { pull_request: { number: 5 } },
+      repository: repository.full_name,
+      token: 'token',
+      typesafeApiKey: 'jev',
+      appLogin: 'cliponaut[bot]',
+      state: { 'state.json': '{"answer":1}', 'labels.json': '["ai-use: none"]', '../evil.json': '1' }
+    };
+    const first = await runGitHubReviewScript(input);
+    assert.equal(first.exitCode, 1);
+    assert.equal(first.outcome.conclusion, 'failure');
+    const seen = JSON.parse(first.outcome.summary);
+    assert.deepEqual(seen.args.slice(-2), ['review', '--request']);
+    assert.equal(seen.actor, 'cliponaut[bot]');
+    assert.equal(seen.key, 'jev');
+    assert.equal(seen.secret_env, null);
+    assert.equal(seen.rules, true);
+    assert.equal(seen.state_json, '{"answer":1}');
+    assert.equal(seen.number, 5);
+    assert.deepEqual(first.state, { 'state.json': '{"answer":1}', 'labels.json': '["ai-use: none", "risk-tier: T1"]' });
+
+    const shadow = await runGitHubReviewScript({ ...input, mode: 'shadow', state: first.state });
+    assert.equal(shadow.outcome.conclusion, 'neutral');
+    assert.deepEqual(JSON.parse(shadow.state!['labels.json']), ['ai-use: none', 'risk-tier: T1', 'risk-tier: T1']);
+  } finally {
+    delete process.env.SECRET_IN_WORKER;
+  }
+});
+
+test('a script that cannot start gives a neutral check', async () => {
+  const result = await runGitHubReviewScript({
+    command: 'review', mode: 'enforce', script: '', globalRules: '', baseFiles: {}, event: {},
+    repository: repository.full_name, token: 't', python: '/nonexistent/python3'
+  });
+  assert.equal(result.outcome.conclusion, 'neutral');
+  assert.equal(result.outcome.title, 'The review automation could not run');
+});
+
+function fakeOctokit(files: Record<string, string>, pullRequest: Record<string, unknown>) {
+  const checks: Array<Record<string, unknown>> = [];
+  const reads: string[] = [];
+  const octokit: GitHubReviewOctokit = {
+    rest: {
+      pulls: { get: async () => ({ data: pullRequest }) },
+      issues: { get: async () => ({ data: { number: 9, state: 'open' } }) },
+      repos: {
+        getContent: async ({ owner, repo, path, ref }) => {
+          const key = `${owner}/${repo}@${ref ?? 'default'}:${path}`;
+          reads.push(key);
+          if (!(key in files)) {
+            throw Object.assign(new Error('Not Found'), { status: 404 });
+          }
+          return { data: { type: 'file', content: Buffer.from(files[key]).toString('base64') } };
+        },
+        listPullRequestsAssociatedWithCommit: async () => ({
+          data: [
+            { number: 5, state: 'open', head: { sha: 'head' } },
+            { number: 6, state: 'closed', head: { sha: 'head' } },
+            { number: 7, state: 'open', head: { sha: 'other' } }
+          ]
+        })
+      },
+      checks: { create: async (params) => { checks.push(params as unknown as Record<string, unknown>); return {}; } }
+    }
+  };
+  return { octokit, checks, reads };
+}
+
+test('a job reads the pinned script, the live rules and the base branch files, keeps state and posts a check', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const { octokit, checks, reads } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global',
+    'micronaut-projects/micronaut-core@base:.github/CODEOWNERS': '* @owner'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] });
+  const saved: Record<string, Record<string, string>> = {};
+  let input: GitHubReviewRunInput | undefined;
+  const outcome = await runGitHubReviewJob(config, { command: 'review', repository: repository.full_name, number: 5 }, {
+    octokit,
+    token: 'token',
+    appLogin: 'cliponaut[bot]',
+    logger: { info() {}, warn() {} },
+    loadState: async () => ({ 'labels.json': '[]' }),
+    saveState: async (key, state) => { saved[key] = state; },
+    run: async (given) => {
+      input = given;
+      return { outcome: { conclusion: 'neutral', title: 'Shadow, would fail: x', summary: 's' }, exitCode: 1, state: { 'labels.json': '["a"]' }, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(outcome?.conclusion, 'neutral');
+  assert.equal(input?.script, 'script');
+  assert.equal(input?.globalRules, 'global');
+  assert.deepEqual(input?.baseFiles, { '.github/CODEOWNERS': '* @owner' });
+  assert.deepEqual(input?.state, { 'labels.json': '[]' });
+  assert.equal((input?.event.pull_request as Record<string, unknown>).number, 5);
+  assert.deepEqual(saved, { 'micronaut-projects/micronaut-core#5': { 'labels.json': '["a"]' } });
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].name, 'review-policy');
+  assert.equal(checks[0].head_sha, 'head');
+  assert.equal(checks[0].status, 'completed');
+  assert.equal(checks[0].conclusion, 'neutral');
+  assert.ok(reads.includes(`${template}@${SHA}:.github/scripts/risk-tier.py`));
+});
+
+test('closed pull requests are skipped and a commit\'s open pull requests are found', async () => {
+  clearGitHubReviewFileCache();
+  const { octokit, checks } = fakeOctokit({}, { number: 5, state: 'closed' });
+  const outcome = await runGitHubReviewJob(config, { command: 'review', repository: repository.full_name, number: 5 }, {
+    octokit, token: 't', logger: { info() {}, warn() {} }, loadState: async () => undefined, saveState: async () => {},
+    run: async () => { throw new Error('must not run'); }
+  });
+  assert.equal(outcome, undefined);
+  assert.equal(checks.length, 0);
+  assert.deepEqual(await resolveGitHubReviewHeadPullRequests(octokit, { repository: repository.full_name, headSha: 'head', pullRequestNumbers: [] }), [5]);
+  assert.deepEqual(await resolveGitHubReviewHeadPullRequests(octokit, { repository: repository.full_name, headSha: 'head', pullRequestNumbers: [3] }), [3]);
+});
+
+test('a burst of jobs for one key costs at most two runs', async () => {
+  const queue = new GitHubReviewQueue(1, 0);
+  let runs = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  queue.enqueue('a', async () => { runs += 1; await gate; });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let index = 0; index < 5; index += 1) {
+    queue.enqueue('a', async () => { runs += 1; });
+  }
+  release();
+  await queue.idle();
+  assert.equal(runs, 2);
+});
