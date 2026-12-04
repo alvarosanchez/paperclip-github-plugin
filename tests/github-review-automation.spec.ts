@@ -31,7 +31,7 @@ test('config needs repositories and a full commit SHA, and defaults to shadow mo
   assert.equal(config.mode, 'shadow');
   assert.equal(config.rulesRef, 'master');
   assert.equal(config.scriptRepository, 'micronaut-projects/micronaut-project-template');
-  assert.deepEqual(config.commands, ['event', 'review', 'issue']);
+  assert.deepEqual(config.commands, ['event', 'review', 'issue', 'automerge']);
   assert.throws(() => normalizeGitHubReviewAutomationConfig({ repositories: ['micronaut-projects/*'], scriptRef: 'master' }), /full commit SHA/);
   assert.throws(() => normalizeGitHubReviewAutomationConfig({ repositories: [], scriptRef: SHA }), /at least one/);
   assert.equal(normalizeGitHubReviewAutomationConfig(undefined), undefined);
@@ -180,7 +180,7 @@ test('a script that cannot start gives a neutral check', async () => {
 function fakeOctokit(
   files: Record<string, string>,
   pullRequest: Record<string, unknown>,
-  ci: { runs?: unknown[]; statuses?: unknown[]; mergeError?: unknown } = {}
+  ci: { runs?: unknown[]; statuses?: unknown[]; mergeError?: unknown; rules?: unknown[] } = {}
 ) {
   const checks: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
@@ -216,6 +216,7 @@ function fakeOctokit(
             { number: 7, state: 'open', head: { sha: 'other' } }
           ]
         }),
+        getBranchRules: async () => ({ data: ci.rules ?? [] }),
         getCombinedStatusForRef: async () => ({ data: { statuses: ci.statuses ?? [] } })
       },
       checks: {
@@ -350,4 +351,43 @@ test('a green sync pull request is merged at its head and its branch deleted; sh
   const refused = fakeOctokit({}, syncPullRequest, { ...green, mergeError: Object.assign(new Error('Required status check is expected'), { status: 405 }) });
   assert.equal(await mergeGitHubSyncPullRequest(syncConfig, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(refused.octokit)), 'left open');
   assert.deepEqual(refused.deletedRefs, []);
+});
+
+test('with required checks on the base branch, only those decide', async () => {
+  const run = (id: number, name: string, conclusion: string, app: number) => ({ id, name, conclusion, status: 'completed', app: { id: app } });
+  const required = [{ context: 'Java CI passed', integrationId: 15368 }, { context: 'license/cla' }];
+  assert.equal(readGitHubChecksVerdict([run(1, 'Java CI passed', 'success', 15368), run(2, 'sonar', 'failure', 9)],
+    [{ context: 'license/cla', state: 'success' }], required).state, 'passed');
+  assert.equal(readGitHubChecksVerdict([run(1, 'Java CI passed', 'success', 99)], [{ context: 'license/cla', state: 'success' }], required).state, 'waiting');
+  assert.equal(readGitHubChecksVerdict([run(1, 'Java CI passed', 'failure', 15368)], [], required).state, 'failed');
+
+  const rules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Java CI passed', integration_id: 15368 }] } }];
+  const merged = fakeOctokit({}, syncPullRequest, { rules, runs: [run(1, 'Java CI passed', 'success', 15368), run(2, 'sonar', 'failure', 9)] });
+  assert.equal(await mergeGitHubSyncPullRequest(syncConfig, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(merged.octokit)), 'merged');
+});
+
+test('a T0 pull request runs the script\'s automerge for itself after its review check', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const enforce = normalizeGitHubReviewAutomationConfig({ repositories: ['micronaut-projects/*'], scriptRef: SHA, mode: 'enforce' })!;
+  const { octokit } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [{ name: 'risk-tier: T0' }] });
+  const commands: Array<[string, number | undefined, Record<string, string> | undefined]> = [];
+  await runGitHubReviewJob(enforce, { command: 'review', repository: repository.full_name, number: 5 }, {
+    ...quietDeps(octokit),
+    loadState: async () => ({ 'labels.json': '["risk-tier: T0"]' }),
+    run: async (given) => {
+      commands.push([given.command, given.number, given.state]);
+      return { outcome: { conclusion: 'success', title: 'ok', summary: 'merged' }, exitCode: 0, stdout: '', stderr: '' };
+    }
+  });
+  assert.deepEqual(commands, [
+    ['review', undefined, { 'labels.json': '["risk-tier: T0"]' }],
+    ['automerge', 5, { 'labels.json': '["risk-tier: T0"]' }]
+  ]);
+  assert.deepEqual(buildGitHubReviewArguments('automerge', 'enforce', 'micronaut-projects/micronaut-core', 5).slice(-7),
+    ['automerge', '--owner', 'micronaut-projects', '--repository', 'micronaut-core', '--number', '5']);
+  assert.ok(buildGitHubReviewArguments('automerge', 'shadow', 'micronaut-projects/micronaut-core', 5).includes('--dry-run'));
 });

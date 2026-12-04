@@ -16,7 +16,7 @@ import { Buffer } from 'node:buffer';
 import { dirname, join } from 'node:path';
 
 export type GitHubReviewAutomationMode = 'shadow' | 'enforce';
-export type GitHubReviewAutomationCommand = 'event' | 'review' | 'issue';
+export type GitHubReviewAutomationCommand = 'event' | 'review' | 'issue' | 'automerge';
 
 export interface GitHubReviewAutomationConfig {
   /** owner/repo or owner/* patterns the automation covers. */
@@ -51,7 +51,7 @@ export const GITHUB_REVIEW_GLOBAL_RULES_PATH = '.github/risk-tiers.global.toml';
 export const GITHUB_REVIEW_REPOSITORY_RULES_PATH = '.github/risk-tiers.toml';
 /** Where read_codeowners looks, relative to the working directory. */
 export const GITHUB_REVIEW_CODEOWNERS_PATHS = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
-export const GITHUB_REVIEW_CHECK_NAMES: Record<Exclude<GitHubReviewAutomationCommand, 'issue'>, string> = {
+export const GITHUB_REVIEW_CHECK_NAMES: Record<'event' | 'review', string> = {
   event: 'risk-tier',
   review: 'review-policy'
 };
@@ -61,7 +61,9 @@ const RECLASSIFYING_LABELS = new Set(['type: breaking', 'type: merge-up']);
 const PULL_REQUEST_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'edited', 'labeled', 'unlabeled', 'ready_for_review']);
 const REVIEW_ACTIONS = new Set(['submitted', 'dismissed']);
 const ISSUE_ACTIONS = new Set(['opened', 'edited']);
-const ALL_COMMANDS: GitHubReviewAutomationCommand[] = ['event', 'review', 'issue'];
+const ALL_COMMANDS: GitHubReviewAutomationCommand[] = ['event', 'review', 'issue', 'automerge'];
+/** The label the script's automerge looks for. */
+const T0_LABEL = 'risk-tier: t0';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -280,7 +282,7 @@ export function readGitHubReviewOutcome(
 }
 
 function defaultTitle(command: GitHubReviewAutomationCommand, conclusion: GitHubReviewOutcome['conclusion']): string {
-  const what = command === 'review' ? 'Review policy' : command === 'event' ? 'Risk tier' : 'Issue type';
+  const what = command === 'review' ? 'Review policy' : command === 'event' ? 'Risk tier' : command === 'automerge' ? 'T0 automerge' : 'Issue type';
   return conclusion === 'success' ? `${what}: passed` : conclusion === 'neutral' ? `${what}: no verdict` : `${what}: failed`;
 }
 
@@ -300,9 +302,19 @@ export function shadowGitHubReviewOutcome(outcome: GitHubReviewOutcome): GitHubR
 }
 
 /** The script arguments for a command. Shadow mode never changes labels or requests reviewers. */
-export function buildGitHubReviewArguments(command: GitHubReviewAutomationCommand, mode: GitHubReviewAutomationMode): string[] {
+export function buildGitHubReviewArguments(
+  command: GitHubReviewAutomationCommand,
+  mode: GitHubReviewAutomationMode,
+  repository?: string,
+  number?: number
+): string[] {
   const args = ['--rules', 'global-rules.toml', '--repository-rules', GITHUB_REVIEW_REPOSITORY_RULES_PATH, command];
-  if (mode === 'shadow' && (command === 'event' || command === 'issue')) {
+  if (command === 'automerge' && repository && number) {
+    // One pull request, not every [automerge] repository of the organisation.
+    const [owner, name] = repository.split('/');
+    args.push('--owner', owner, '--repository', name, '--number', String(number));
+  }
+  if (mode === 'shadow' && (command === 'event' || command === 'issue' || command === 'automerge')) {
     args.push('--dry-run');
   }
   if (mode === 'enforce' && command === 'review') {
@@ -328,6 +340,8 @@ export interface GitHubReviewRunInput {
    * (state.json holds Jev's last answer, labels.json the labels the script set itself).
    */
   state?: Record<string, string>;
+  /** The pull request or issue, for commands that take it as arguments (automerge). */
+  number?: number;
   python?: string;
   timeoutMs?: number;
 }
@@ -396,7 +410,7 @@ export async function runGitHubReviewScript(input: GitHubReviewRunInput): Promis
       ...(input.appLogin ? { RISK_TIER_ACTOR: input.appLogin } : {}),
       ...(input.typesafeApiKey ? { TYPESAFE_API_KEY: input.typesafeApiKey } : {})
     };
-    const args = ['-I', join(directory, 'risk-tier.py'), ...buildGitHubReviewArguments(input.command, input.mode)];
+    const args = ['-I', join(directory, 'risk-tier.py'), ...buildGitHubReviewArguments(input.command, input.mode, input.repository, input.number)];
     const { exitCode, stdout, stderr } = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
       execFile(input.python ?? 'python3', args, {
         cwd: directory,
@@ -532,6 +546,7 @@ export interface GitHubReviewOctokit {
     repos: {
       getContent(params: { owner: string; repo: string; path: string; ref?: string; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       listPullRequestsAssociatedWithCommit(params: { owner: string; repo: string; commit_sha: string; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      getBranchRules(params: { owner: string; repo: string; branch: string; per_page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       getCombinedStatusForRef(params: { owner: string; repo: string; ref: string; per_page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
     };
     checks: {
@@ -739,7 +754,7 @@ export async function runGitHubReviewJob(
     conclusion: result.outcome.conclusion,
     title: result.outcome.title
   };
-  if (job.command === 'issue' || !headSha) {
+  if (job.command === 'issue' || job.command === 'automerge' || !headSha) {
     deps.logger.info('Review automation ran.', meta);
     return result.outcome;
   }
@@ -754,10 +769,37 @@ export async function runGitHubReviewJob(
     headers: GITHUB_API_HEADERS
   });
   deps.logger.info('Review automation posted its check.', { ...meta, headSha });
-  if (job.command === 'review' && config.syncMerge && isGitHubSyncPullRequest(config.syncMerge, event.pull_request as Record<string, unknown>)) {
-    await mergeGitHubSyncPullRequest(config, job.repository, event.pull_request as Record<string, unknown>, deps);
+  const pullRequest = event.pull_request as Record<string, unknown>;
+  if (job.command === 'review' && config.syncMerge && isGitHubSyncPullRequest(config.syncMerge, pullRequest)) {
+    await mergeGitHubSyncPullRequest(config, job.repository, pullRequest, deps);
+  } else if (job.command === 'review' && config.commands.includes('automerge') && hasGitHubLabel(pullRequest, T0_LABEL)) {
+    // The script decides: the classifier's T0 label, an AI approval of the head, and every check passed.
+    const merge = await (deps.run ?? runGitHubReviewScript)({
+      command: 'automerge',
+      mode: config.mode,
+      script,
+      globalRules,
+      baseFiles: {},
+      event,
+      repository: job.repository,
+      number: job.number,
+      token: deps.token,
+      ...(deps.appLogin ? { appLogin: deps.appLogin } : {}),
+      ...((result.state ?? state) ? { state: result.state ?? state } : {})
+    });
+    deps.logger.info('T0 automerge ran.', {
+      repository: job.repository,
+      number: job.number,
+      mode: config.mode,
+      exitCode: merge.exitCode,
+      summary: merge.outcome.summary.slice(0, 500)
+    });
   }
   return result.outcome;
+}
+
+function hasGitHubLabel(item: Record<string, unknown>, name: string): boolean {
+  return Array.isArray(item.labels) && item.labels.some((label) => isRecord(label) && asString(label.name)?.toLowerCase() === name);
 }
 
 /** A sync pull request: opened by a sync author from a sync branch of the same repository, not a draft. */
@@ -780,11 +822,47 @@ const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
  * Whether every check and commit status on a commit passed: the newest run of each app and name
  * counts, as the script's checks_verdict does. Returns why not, or undefined when all passed.
  */
-export function readGitHubChecksVerdict(checkRuns: unknown[], statuses: unknown[]): { state: 'passed' | 'waiting' | 'failed'; reason: string } {
+export interface GitHubRequiredCheck {
+  context: string;
+  integrationId?: number;
+}
+
+export function readGitHubChecksVerdict(
+  checkRuns: unknown[],
+  statuses: unknown[],
+  required: GitHubRequiredCheck[] = []
+): { state: 'passed' | 'waiting' | 'failed'; reason: string } {
   const latest = new Map<string, Record<string, unknown>>();
   for (const run of checkRuns.filter(isRecord).sort((left, right) => Number(left.id ?? 0) - Number(right.id ?? 0))) {
     const appId = isRecord(run.app) ? String(run.app.id ?? '') : '';
     latest.set(`${appId}|${String(run.name ?? '')}`, run);
+  }
+  if (required.length > 0) {
+    // As the sync workflow did: a branch with required checks waits for those alone.
+    const failed: string[] = [];
+    const pending: string[] = [];
+    for (const check of required) {
+      const runs = [...latest.values()].filter((run) => run.name === check.context
+        && (check.integrationId === undefined || (isRecord(run.app) && Number(run.app.id) === check.integrationId)));
+      const contextStatuses = check.integrationId === undefined
+        ? statuses.filter(isRecord).filter((status) => status.context === check.context)
+        : [];
+      const results = [
+        ...runs.map((run) => run.status !== 'completed' ? 'pending' : PASSING_CONCLUSIONS.has(String(run.conclusion)) ? 'passed' : 'failed'),
+        ...contextStatuses.map((status) => status.state === 'success' ? 'passed' : status.state === 'pending' ? 'pending' : 'failed')
+      ];
+      if (results.includes('passed')) {
+        continue;
+      }
+      (results.includes('failed') ? failed : pending).push(check.context);
+    }
+    if (failed.length > 0) {
+      return { state: 'failed', reason: `${failed.sort().join(', ')} failed` };
+    }
+    if (pending.length > 0) {
+      return { state: 'waiting', reason: `${pending.sort().join(', ')} not passed yet` };
+    }
+    return { state: 'passed', reason: 'every required check passed' };
   }
   const failed: string[] = [];
   const pending: string[] = [];
@@ -842,7 +920,24 @@ export async function mergeGitHubSyncPullRequest(
   }
   const { data: combined } = await deps.octokit.rest.repos.getCombinedStatusForRef({ ...target, ref: headSha, per_page: 100, headers: GITHUB_API_HEADERS });
   const statuses = isRecord(combined) && Array.isArray(combined.statuses) ? combined.statuses : [];
-  const verdict = readGitHubChecksVerdict(runs, statuses);
+  const baseRef = isRecord(pullRequest.base) ? asString(pullRequest.base.ref) : undefined;
+  const required: GitHubRequiredCheck[] = [];
+  if (baseRef) {
+    const { data: rules } = await deps.octokit.rest.repos.getBranchRules({ ...target, branch: baseRef, per_page: 100, headers: GITHUB_API_HEADERS });
+    for (const rule of Array.isArray(rules) ? rules : []) {
+      const checks = isRecord(rule) && rule.type === 'required_status_checks' && isRecord(rule.parameters)
+        && Array.isArray(rule.parameters.required_status_checks) ? rule.parameters.required_status_checks : [];
+      for (const check of checks) {
+        if (isRecord(check) && asString(check.context)) {
+          required.push({
+            context: asString(check.context)!,
+            ...(typeof check.integration_id === 'number' ? { integrationId: check.integration_id } : {})
+          });
+        }
+      }
+    }
+  }
+  const verdict = readGitHubChecksVerdict(runs, statuses, required);
   const meta = { repository, number, headSha, reason: verdict.reason };
   if (verdict.state !== 'passed') {
     deps.logger.info(`Sync pull request ${verdict.state === 'failed' ? 'left open' : 'waiting'}.`, meta);
