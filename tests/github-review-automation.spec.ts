@@ -6,6 +6,9 @@ import {
   clearGitHubReviewFileCache,
   describeGitHubReviewWork,
   GitHubReviewQueue,
+  isGitHubSyncPullRequest,
+  mergeGitHubSyncPullRequest,
+  readGitHubChecksVerdict,
   normalizeGitHubReviewAutomationConfig,
   readGitHubReviewOutcome,
   resolveGitHubReviewHeadPullRequests,
@@ -174,12 +177,28 @@ test('a script that cannot start gives a neutral check', async () => {
   assert.equal(result.outcome.title, 'The review automation could not run');
 });
 
-function fakeOctokit(files: Record<string, string>, pullRequest: Record<string, unknown>) {
+function fakeOctokit(
+  files: Record<string, string>,
+  pullRequest: Record<string, unknown>,
+  ci: { runs?: unknown[]; statuses?: unknown[]; mergeError?: unknown } = {}
+) {
   const checks: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
+  const merges: Array<Record<string, unknown>> = [];
+  const deletedRefs: string[] = [];
   const octokit: GitHubReviewOctokit = {
     rest: {
-      pulls: { get: async () => ({ data: pullRequest }) },
+      pulls: {
+        get: async () => ({ data: pullRequest }),
+        merge: async (params) => {
+          if (ci.mergeError) {
+            throw ci.mergeError;
+          }
+          merges.push(params as unknown as Record<string, unknown>);
+          return {};
+        }
+      },
+      git: { deleteRef: async ({ ref }) => { deletedRefs.push(ref); return {}; } },
       issues: { get: async () => ({ data: { number: 9, state: 'open' } }) },
       repos: {
         getContent: async ({ owner, repo, path, ref }) => {
@@ -196,12 +215,16 @@ function fakeOctokit(files: Record<string, string>, pullRequest: Record<string, 
             { number: 6, state: 'closed', head: { sha: 'head' } },
             { number: 7, state: 'open', head: { sha: 'other' } }
           ]
-        })
+        }),
+        getCombinedStatusForRef: async () => ({ data: { statuses: ci.statuses ?? [] } })
       },
-      checks: { create: async (params) => { checks.push(params as unknown as Record<string, unknown>); return {}; } }
+      checks: {
+        listForRef: async () => ({ data: { check_runs: ci.runs ?? [] } }),
+        create: async (params) => { checks.push(params as unknown as Record<string, unknown>); return {}; }
+      }
     }
   };
-  return { octokit, checks, reads };
+  return { octokit, checks, reads, merges, deletedRefs };
 }
 
 test('a job reads the pinned script, the live rules and the base branch files, keeps state and posts a check', async () => {
@@ -267,4 +290,64 @@ test('a burst of jobs for one key costs at most two runs', async () => {
   release();
   await queue.idle();
   assert.equal(runs, 2);
+});
+
+const syncConfig = normalizeGitHubReviewAutomationConfig({
+  repositories: ['micronaut-projects/*'],
+  scriptRef: SHA,
+  mode: 'enforce',
+  syncMerge: { authors: ['micronaut-build'], headPrefix: 'sync-files-' }
+})!;
+const syncPullRequest = {
+  number: 8,
+  state: 'open',
+  draft: false,
+  user: { login: 'micronaut-build' },
+  head: { sha: 'head', ref: 'sync-files-123', repo: { full_name: 'micronaut-projects/micronaut-core' } },
+  base: { sha: 'base', ref: '5.0.x', repo: { full_name: 'micronaut-projects/micronaut-core' } }
+};
+const quietDeps = (octokit: GitHubReviewOctokit) => ({
+  octokit, token: 't', logger: { info() {}, warn() {} }, loadState: async () => undefined, saveState: async () => {}
+});
+
+test('only sync pull requests from a sync author and branch of the same repository count', () => {
+  assert.throws(() => normalizeGitHubReviewAutomationConfig({ repositories: ['a/*'], scriptRef: SHA, syncMerge: { authors: [] } }), /syncMerge/);
+  assert.equal(syncConfig.syncMerge?.mergeMethod, 'squash');
+  assert.ok(isGitHubSyncPullRequest(syncConfig.syncMerge!, syncPullRequest));
+  assert.ok(!isGitHubSyncPullRequest(syncConfig.syncMerge!, { ...syncPullRequest, user: { login: 'someone' } }));
+  assert.ok(!isGitHubSyncPullRequest(syncConfig.syncMerge!, { ...syncPullRequest, draft: true }));
+  assert.ok(!isGitHubSyncPullRequest(syncConfig.syncMerge!, { ...syncPullRequest, head: { ...syncPullRequest.head, ref: 'feature' } }));
+  assert.ok(!isGitHubSyncPullRequest(syncConfig.syncMerge!, {
+    ...syncPullRequest, head: { ...syncPullRequest.head, repo: { full_name: 'fork/micronaut-core' } }
+  }));
+});
+
+test('checks pass only when the newest run of every check and every status passed', () => {
+  const run = (id: number, name: string, conclusion: string | null, status = 'completed', app = 1) => ({ id, name, conclusion, status, app: { id: app } });
+  assert.equal(readGitHubChecksVerdict([], []).state, 'waiting');
+  assert.equal(readGitHubChecksVerdict([run(1, 'build', 'failure'), run(2, 'build', 'success')], []).state, 'passed');
+  assert.equal(readGitHubChecksVerdict([run(1, 'build', 'success'), run(2, 'build', 'failure', 'completed', 2)], []).state, 'failed');
+  assert.equal(readGitHubChecksVerdict([run(1, 'build', null, 'in_progress')], []).state, 'waiting');
+  assert.equal(readGitHubChecksVerdict([run(1, 'build', 'neutral')], [{ context: 'license/cla', state: 'pending' }]).state, 'waiting');
+  assert.equal(readGitHubChecksVerdict([run(1, 'build', 'skipped')], [{ context: 'license/cla', state: 'error' }]).state, 'failed');
+});
+
+test('a green sync pull request is merged at its head and its branch deleted; shadow mode only logs', async () => {
+  const green = { runs: [{ id: 1, name: 'Java CI passed', status: 'completed', conclusion: 'success', app: { id: 15368 } }], statuses: [{ context: 'license/cla', state: 'success' }] };
+  const merged = fakeOctokit({}, syncPullRequest, green);
+  assert.equal(await mergeGitHubSyncPullRequest(syncConfig, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(merged.octokit)), 'merged');
+  assert.deepEqual(merged.merges.map((merge) => [merge.pull_number, merge.sha, merge.merge_method]), [[8, 'head', 'squash']]);
+  assert.deepEqual(merged.deletedRefs, ['heads/sync-files-123']);
+
+  const shadow = fakeOctokit({}, syncPullRequest, green);
+  assert.equal(await mergeGitHubSyncPullRequest({ ...syncConfig, mode: 'shadow' }, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(shadow.octokit)), 'would merge');
+  assert.equal(shadow.merges.length, 0);
+
+  const red = fakeOctokit({}, syncPullRequest, { runs: [{ id: 1, name: 'Java CI passed', status: 'completed', conclusion: 'failure', app: { id: 1 } }] });
+  assert.equal(await mergeGitHubSyncPullRequest(syncConfig, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(red.octokit)), 'left open');
+  assert.equal(red.merges.length, 0);
+
+  const refused = fakeOctokit({}, syncPullRequest, { ...green, mergeError: Object.assign(new Error('Required status check is expected'), { status: 405 }) });
+  assert.equal(await mergeGitHubSyncPullRequest(syncConfig, 'micronaut-projects/micronaut-core', syncPullRequest, quietDeps(refused.octokit)), 'left open');
+  assert.deepEqual(refused.deletedRefs, []);
 });
