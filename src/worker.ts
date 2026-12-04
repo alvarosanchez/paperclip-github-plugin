@@ -51,6 +51,16 @@ import {
   type AgentMemoryEntry
 } from './agent-memory.ts';
 import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
+import {
+  describeGitHubReviewWork,
+  GitHubReviewQueue,
+  normalizeGitHubReviewAutomationConfig,
+  resolveGitHubReviewHeadPullRequests,
+  runGitHubReviewJob,
+  type GitHubReviewAutomationConfig,
+  type GitHubReviewJob,
+  type GitHubReviewOctokit
+} from './github-review-automation.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
   GITHUB_BACKLOG_ACTION,
@@ -184,6 +194,8 @@ interface GitHubSyncConfig {
   githubWebhookSecretRefs?: GitHubTokenRefs;
   githubEventRoutesByCompanyId?: GitHubEventRoutesByCompanyId;
   githubIssueFieldsByCompanyId?: GitHubIssueFieldSyncByCompanyId;
+  /** Company id to the review automation that runs the template's risk-tier script on events. */
+  githubReviewAutomationByCompanyId?: Record<string, GitHubReviewAutomationConfig>;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   githubToken?: string;
@@ -1512,6 +1524,7 @@ interface GitHubWebhookCompany {
   appSlug?: string;
   routes: GitHubEventRoute[];
   issueFields?: GitHubIssueFieldSync;
+  reviewAutomation?: GitHubReviewAutomationConfig;
 }
 
 /**
@@ -1569,7 +1582,10 @@ async function resolveVerifiedGitHubWebhookCompanies(
         companyId,
         ...(app.slug ? { appSlug: app.slug } : {}),
         routes: config.githubEventRoutesByCompanyId?.[companyId] ?? [],
-        ...(config.githubIssueFieldsByCompanyId?.[companyId] ? { issueFields: config.githubIssueFieldsByCompanyId[companyId] } : {})
+        ...(config.githubIssueFieldsByCompanyId?.[companyId] ? { issueFields: config.githubIssueFieldsByCompanyId[companyId] } : {}),
+        ...(config.githubReviewAutomationByCompanyId?.[companyId]
+          ? { reviewAutomation: config.githubReviewAutomationByCompanyId[companyId] }
+          : {})
       });
     }
   }
@@ -1743,6 +1759,127 @@ async function syncGitHubIssueFields(
   }
 }
 
+/** Events the review automation reads, beyond those that can wake an agent. */
+const GITHUB_REVIEW_AUTOMATION_EVENTS = new Set(['pull_request', 'pull_request_review', 'issues', 'check_suite', 'check_run', 'status']);
+const GITHUB_REVIEW_STATE_KEY_PREFIX = 'paperclip-github-plugin-review-state:';
+const githubReviewQueue = new GitHubReviewQueue();
+
+/** A config with a bad entry keeps the other companies' automation. */
+function normalizeGitHubReviewAutomationByCompanyId(value: unknown): Record<string, GitHubReviewAutomationConfig> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+  const entries: Array<[string, GitHubReviewAutomationConfig]> = [];
+  for (const [rawCompanyId, entry] of Object.entries(value)) {
+    const companyId = normalizeCompanyId(rawCompanyId);
+    if (!companyId) {
+      continue;
+    }
+    try {
+      const config = normalizeGitHubReviewAutomationConfig(entry, `githubReviewAutomationByCompanyId.${companyId}`);
+      if (config) {
+        entries.push([companyId, config]);
+      }
+    } catch (error) {
+      pluginRuntimeContext?.logger.warn('The review automation config is invalid and is ignored.', {
+        companyId,
+        error: getErrorMessage(error)
+      });
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Queues the script runs a delivery asks for. The delivery returns at once: runs take seconds to
+ * minutes, and a burst of events on one pull request is folded into at most two runs. A failure
+ * is logged and never fails the delivery, since the routes' wakes do not depend on it.
+ */
+async function scheduleGitHubReviewAutomation(
+  ctx: PluginSetupContext,
+  company: GitHubWebhookCompany,
+  event: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const config = company.reviewAutomation!;
+  const work = describeGitHubReviewWork(config, event, payload, company.appSlug);
+  if (!work) {
+    return;
+  }
+  const enqueue = (job: GitHubReviewJob) => {
+    githubReviewQueue.enqueue(`${company.companyId}|${job.command}|${job.repository.toLowerCase()}#${job.number}`, async () => {
+      try {
+        await runGitHubReviewJob(config, job, await createGitHubReviewDependencies(ctx, company, config));
+      } catch (error) {
+        ctx.logger.warn('Review automation could not run.', {
+          companyId: company.companyId,
+          repository: job.repository,
+          number: job.number,
+          command: job.command,
+          error: getErrorMessage(error)
+        });
+      }
+    });
+  };
+  work.jobs.forEach(enqueue);
+  if (work.head) {
+    try {
+      const octokit = await createGitHubToolOctokit(ctx, company.companyId, { toolName: 'github_review_automation' });
+      const numbers = await resolveGitHubReviewHeadPullRequests(octokit as unknown as GitHubReviewOctokit, work.head);
+      for (const number of numbers) {
+        enqueue({ command: 'review', repository: work.head.repository, number });
+      }
+    } catch (error) {
+      ctx.logger.warn('Review automation could not find the pull requests of a commit.', {
+        companyId: company.companyId,
+        repository: work.head.repository,
+        headSha: work.head.headSha,
+        error: getErrorMessage(error)
+      });
+    }
+  }
+}
+
+async function createGitHubReviewDependencies(
+  ctx: PluginSetupContext,
+  company: GitHubWebhookCompany,
+  config: GitHubReviewAutomationConfig
+) {
+  const { companyId } = company;
+  const token = (await resolveGithubToken(ctx, { companyId })).trim();
+  if (!token) {
+    throw new Error(MISSING_GITHUB_ACCESS_MESSAGE);
+  }
+  const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_review_automation' });
+  const typesafeApiKey = config.typesafeApiKeyRef
+    ? (await resolvePluginSecret(ctx, config.typesafeApiKeyRef, {
+      companyId,
+      configPath: `githubReviewAutomationByCompanyId.${companyId}.typesafeApiKeyRef`
+    })).trim()
+    : undefined;
+  const scope = (key: string) => ({ scopeKind: 'company' as const, scopeId: companyId, stateKey: `${GITHUB_REVIEW_STATE_KEY_PREFIX}${key}` });
+  return {
+    octokit: octokit as unknown as GitHubReviewOctokit,
+    token,
+    ...(company.appSlug ? { appLogin: `${company.appSlug}[bot]`.toLowerCase() } : {}),
+    ...(typesafeApiKey ? { typesafeApiKey } : {}),
+    logger: {
+      info: (message: string, meta?: Record<string, unknown>) => ctx.logger.info(message, { companyId, ...meta }),
+      warn: (message: string, meta?: Record<string, unknown>) => ctx.logger.warn(message, { companyId, ...meta })
+    },
+    async loadState(key: string) {
+      const saved = await ctx.state.get(scope(key));
+      if (!isPlainRecord(saved) || !isPlainRecord(saved.files)) {
+        return undefined;
+      }
+      return Object.fromEntries(Object.entries(saved.files).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+    },
+    async saveState(key: string, files: Record<string, string>) {
+      await ctx.state.set(scope(key), { files, updatedAt: new Date().toISOString() });
+    }
+  };
+}
+
 async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhookInput): Promise<void> {
   if (input.endpointKey !== GITHUB_WEBHOOK_ENDPOINT_KEY) {
     throw new Error(`Unknown webhook endpoint "${input.endpointKey}".`);
@@ -1769,7 +1906,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   // is used.
   const ci = describeGitHubCiCompletion(headers.event, payload);
   const directSubject = ci ? undefined : describeGitHubEvent(headers.event, payload);
-  if (!ci && !directSubject && headers.event !== 'ping') {
+  if (!ci && !directSubject && headers.event !== 'ping' && !GITHUB_REVIEW_AUTOMATION_EVENTS.has(headers.event)) {
     return;
   }
 
@@ -1792,6 +1929,9 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
 
   const failures: string[] = [];
   for (const company of companies) {
+    if (company.reviewAutomation) {
+      await scheduleGitHubReviewAutomation(ctx, company, headers.event, payload);
+    }
     if (company.issueFields && !ci) {
       await syncGitHubIssueFields(ctx, company.companyId, company.issueFields, headers.event, payload);
     }
@@ -2207,6 +2347,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubWebhookSecretRefs = normalizeGitHubTokenRefs(record.githubWebhookSecretRefs);
   const githubEventRoutesByCompanyId = normalizeGitHubEventRoutesByCompanyId(record.githubEventRoutesByCompanyId);
   const githubIssueFieldsByCompanyId = normalizeGitHubIssueFieldSyncByCompanyId(record.githubIssueFieldsByCompanyId);
+  const githubReviewAutomationByCompanyId = normalizeGitHubReviewAutomationByCompanyId(record.githubReviewAutomationByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
   const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
     ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
@@ -2222,6 +2363,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubWebhookSecretRefs ? { githubWebhookSecretRefs } : {}),
     ...(githubEventRoutesByCompanyId ? { githubEventRoutesByCompanyId } : {}),
     ...(githubIssueFieldsByCompanyId ? { githubIssueFieldsByCompanyId } : {}),
+    ...(githubReviewAutomationByCompanyId ? { githubReviewAutomationByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(githubToken ? { githubToken } : {}),
