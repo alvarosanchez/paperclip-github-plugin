@@ -542,6 +542,46 @@ test('search_repository_items strips repository qualifiers from the free-text qu
 });
 
 
+test('search_repository_items searches every public repository of an organization', async () => {
+  const harness = await createGitHubAgentToolHarness();
+  const originalFetch = globalThis.fetch;
+  let capturedQuery = '';
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/search/issues') {
+      capturedQuery = url.searchParams.get('q') ?? '';
+      return jsonResponse({
+        total_count: 1,
+        incomplete_results: false,
+        items: [{ number: 3, title: 'Stalled', state: 'open', html_url: 'https://github.com/paperclipai/other/issues/3', repository_url: 'https://api.github.com/repos/paperclipai/other', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z', user: { login: 'someone' }, labels: [] }]
+      });
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('search_repository_items', {
+      organization: 'paperclipai',
+      query: 'label:"status: in progress" org:other'
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.ok(!result.error);
+    assert.match(capturedQuery, /^org:paperclipai is:public /);
+    assert.doesNotMatch(capturedQuery, /org:other/);
+    assert.equal((result.data as { items: Array<{ repository: string }> }).items[0]!.repository, 'paperclipai/other');
+
+    const both = await harness.executeTool('search_repository_items', {
+      organization: 'paperclipai',
+      repository: 'paperclipai/example-repo',
+      query: 'x'
+    }, { companyId: 'company-1', projectId: 'project-1' });
+    assert.match(String(both.error), /not both/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 test('assign_to_current_user assigns the GitHub issue to the token owner without removing existing assignees', async () => {
   const harness = await createGitHubAgentToolHarness();
   const originalFetch = globalThis.fetch;

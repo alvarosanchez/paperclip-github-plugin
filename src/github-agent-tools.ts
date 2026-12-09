@@ -118,13 +118,17 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'search_repository_items',
     displayName: 'Search Repository Items',
-    description: 'Search issues and pull requests in a GitHub repository for triage and deduplication.',
+    description: 'Search issues and pull requests in a GitHub repository, or in every public repository of an organization, for triage, deduplication and queue care. Each item names its repository.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['query'],
       properties: {
         repository: repositoryProperty,
+        organization: {
+          type: 'string',
+          description: 'Instead of repository: search every public repository of this organization, such as micronaut-projects.'
+        },
         query: {
           type: 'string',
           description: 'Free-text search query.'

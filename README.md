@@ -206,7 +206,7 @@ curl -sS --fail-with-body "${auth[@]}" "$API/api/companies/$COMPANY_ID/tools/pro
 
 ## Agent tools
 
-Every tool that targets an issue or pull request takes `repository` (`owner/repo` or `https://github.com/owner/repo`) and `issueNumber` or `pullRequestNumber`.
+Every tool that targets an issue or pull request takes `repository` (`owner/repo` or `https://github.com/owner/repo`) and `issueNumber` or `pullRequestNumber`. `search_repository_items` can take `organization` instead of `repository` to search every public repository of that organization at once; each item it returns names its repository.
 
 | Area | Tools |
 | --- | --- |

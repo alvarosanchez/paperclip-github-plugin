@@ -5050,7 +5050,17 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
     getGitHubAgentToolDeclaration('search_repository_items'),
     async (params, runCtx) => executeGitHubTool(async () => {
       const input = getToolInputRecord(params);
-      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      // `organization` searches every public repository of one organization at once (the Steward's
+      // weekly lists), instead of one repository at a time.
+      const organization = normalizeOptionalToolString(input.organization);
+      if (organization && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(organization)) {
+        throw new Error('organization must be a GitHub organization login, such as micronaut-projects.');
+      }
+      if (organization && normalizeOptionalToolString(input.repository)) {
+        throw new Error('Pass repository or organization, not both.');
+      }
+      const repository = organization ? undefined : await resolveGitHubToolRepository(ctx, runCtx, input);
+      const scopeLabel = repository ? formatRepositoryLabel(repository) : `the public repositories of ${organization}`;
       const octokit = await createAgentToolOctokit(runCtx, 'search_repository_items', repository);
       const rawQuery = normalizeOptionalToolString(input.query);
       if (!rawQuery) {
@@ -5070,7 +5080,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const labels = normalizeToolStringArray(input.labels);
       const limit = normalizeToolPositiveInteger(input.limit) ?? 10;
       const searchTerms = [
-        `repo:${formatRepositoryLabel(repository)}`,
+        repository ? `repo:${formatRepositoryLabel(repository)}` : `org:${organization} is:public`,
         query.trim(),
         type === 'issue' ? 'is:issue' : type === 'pull_request' ? 'is:pr' : '',
         state === 'open' ? 'is:open' : state === 'closed' ? 'is:closed' : '',
@@ -5086,6 +5096,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         }
       });
       const items = response.data.items.map((item) => ({
+        repository: item.repository_url.replace(/^.*\/repos\//, ''),
         number: item.number,
         title: item.title,
         kind: item.pull_request ? 'pull_request' as const : 'issue' as const,
@@ -5109,9 +5120,9 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       }));
 
       return buildToolSuccessResult(
-        `Found ${items.length} matching GitHub ${items.length === 1 ? 'item' : 'items'} in ${formatRepositoryLabel(repository)}.`,
+        `Found ${items.length} matching GitHub ${items.length === 1 ? 'item' : 'items'} in ${scopeLabel}.`,
         {
-          repository: repository.url,
+          ...(repository ? { repository: repository.url } : { organization }),
           query,
           type,
           state,
