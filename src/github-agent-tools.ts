@@ -918,15 +918,16 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
-    name: 'get_repository_read_token',
-    displayName: 'Get Repository Read Token',
-    description: 'Mint a GitHub token that can only read the contents of one repository, valid for at most an hour, for a script that clones a private repository. Only repositories the plugin config lists in githubReadTokenRepositoriesByCompanyId are allowed. Call it from a script, never print the token, and never put it in a comment, memory or file.',
+    name: 'sync_private_mirror',
+    displayName: 'Sync Private Repository Mirror',
+    description: 'Bring the worker\'s read-only mirror of a private repository up to date (every branch, pull request head and tag) and return its path, which the agent\'s sandbox can mount read-only. The worker fetches with the App\'s token itself, so no token reaches the agent. Only repositories the plugin config lists in githubReadTokenRepositoriesByCompanyId are mirrored. Waits up to waitSeconds; while the status is syncing, call again.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['repository'],
       properties: {
-        repository: repositoryProperty
+        repository: repositoryProperty,
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 20, description: 'How long to wait for the sync, at most 20 seconds. Defaults to 20. A first sync of a large repository takes minutes: keep calling until the status is ready.' }
       }
     }
   },

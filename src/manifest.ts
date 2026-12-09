@@ -106,8 +106,8 @@ export const manifest: PaperclipPluginManifestV1 = {
       },
       githubReadTokenRepositoriesByCompanyId: {
         type: 'object',
-        title: 'Repository Read Tokens',
-        description: 'Company id to the repositories (owner/repo, no wildcards) whose contents an agent with the get_repository_read_token tool may read, such as private repositories a review script clones.',
+        title: 'Private Repository Mirrors',
+        description: 'Company id to the private repositories (owner/repo, no wildcards) the worker mirrors for agents with the sync_private_mirror tool, such as repositories a review script reads.',
         additionalProperties: {
           type: 'array',
           items: { type: 'string' }

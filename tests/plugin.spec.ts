@@ -4795,7 +4795,20 @@ test('the backlog job wakes a ci_completed route only for pull requests whose CI
   }
 });
 
-test('get_repository_read_token mints a contents:read token for one listed repository only', async () => {
+test('sync_private_mirror fetches a listed private repository with a scoped token in the worker and returns only the path', async () => {
+  const workerModule = await importFreshWorkerModule();
+  plugin = workerModule.default;
+  const setPrivateMirrorSyncerForTests = workerModule.setPrivateMirrorSyncerForTests as (syncer: unknown) => void;
+  const { PrivateMirrorSyncer } = await import('../src/github-private-mirror.ts');
+  const root = await mkdtemp(join(tmpdir(), 'private-mirrors-'));
+  const gitCalls: Array<{ args: string[]; header?: string }> = [];
+  setPrivateMirrorSyncerForTests(new PrivateMirrorSyncer(root, async (args, env) => {
+    gitCalls.push({ args, header: env.GIT_CONFIG_VALUE_0 });
+    if (args[0] === 'init') {
+      await mkdir(args[3], { recursive: true });
+      await writeFile(join(args[3], 'HEAD'), 'ref: refs/heads/main\n');
+    }
+  }));
   const { harness } = await createGitHubWebhookHarness([], {
     githubReadTokenRepositoriesByCompanyId: { 'company-1': ['paperclipai/Private-Repo', 'paperclipai/*'] }
   });
@@ -4809,25 +4822,63 @@ test('get_repository_read_token mints a contents:read token for one listed repos
     }
     throw new Error(`Unexpected request: ${url.toString()}`);
   };
+  const call = (repository: string) => harness.executeTool('sync_private_mirror', { repository, waitSeconds: 5 }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
 
   try {
-    const result = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+    const result = await call('paperclipai/private-repo');
     assert.ok(!result.error, String(result.error));
+    const mirrorPath = join(root, 'paperclipai/private-repo.git');
+    assert.deepEqual(result.data, { repository: 'paperclipai/private-repo', mirrorPath, status: 'ready', syncedAt: (result.data as { syncedAt: string }).syncedAt });
+    assert.doesNotMatch(JSON.stringify(result), /ghs_|extraheader|basic /i, 'nothing token-like leaves the worker');
     assert.deepEqual(mints, [{ repositories: ['private-repo'], permissions: { contents: 'read' } }]);
-    assert.equal((result.data as { token: string }).token, 'ghs_scoped_1');
-    assert.equal((result.data as { expiresAt: string }).expiresAt, '2026-12-09T11:00:00.000Z');
-    assert.doesNotMatch(String(result.content), /ghs_/, 'the token stays out of the text');
+    assert.deepEqual(gitCalls.map((entry) => entry.args.slice(0, 4)), [
+      ['init', '--bare', '--quiet', `${mirrorPath}.building`],
+      ['--git-dir', `${mirrorPath}.building`, 'remote', 'add'],
+      ['--git-dir', `${mirrorPath}.building`, 'fetch', '--quiet']
+    ]);
+    assert.ok(gitCalls[2].args.includes('+refs/pull/*/head:refs/pull/*/head'));
+    assert.equal(gitCalls[2].header, `AUTHORIZATION: basic ${Buffer.from('x-access-token:ghs_scoped_1').toString('base64')}`);
+    assert.ok((await stat(join(mirrorPath, 'HEAD'))).isFile(), 'the finished mirror is moved into place');
 
-    const again = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
-    assert.equal((again.data as { token: string }).token, 'ghs_scoped_2', 'each call mints its own token');
+    await call('paperclipai/private-repo');
+    assert.deepEqual(gitCalls[3].args.slice(0, 3), ['--git-dir', mirrorPath, 'fetch'], 'later syncs fetch into the existing mirror');
 
     for (const repository of ['paperclipai/example-repo', 'other/private-repo']) {
-      const refused = await harness.executeTool('get_repository_read_token', { repository }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+      const refused = await call(repository);
       assert.match(String(refused.error), /not listed in githubReadTokenRepositoriesByCompanyId/);
     }
     assert.equal(mints.length, 2, 'unlisted repositories, wildcards included, get nothing');
   } finally {
     globalThis.fetch = originalFetch;
+    setPrivateMirrorSyncerForTests(undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a slow private mirror sync answers syncing, keeps one fetch running and reports a failure', async () => {
+  const { PrivateMirrorSyncer } = await import('../src/github-private-mirror.ts');
+  const root = await mkdtemp(join(tmpdir(), 'private-mirrors-'));
+  let release!: () => void;
+  let fetches = 0;
+  const syncer = new PrivateMirrorSyncer(root, async (args) => {
+    if (args.includes('fetch')) {
+      fetches += 1;
+      await new Promise<void>((resolve) => { release = resolve; });
+      throw new Error('fatal: repository not found');
+    }
+    if (args[0] === 'init') await mkdir(args[3], { recursive: true });
+  });
+  try {
+    assert.equal((await syncer.sync('a/b', async () => 't', 0)).status, 'syncing');
+    assert.equal((await syncer.sync('a/b', async () => 't', 0)).status, 'syncing');
+    assert.equal(fetches, 1, 'a second call joins the running sync');
+    release();
+    const failed = await syncer.sync('a/b', async () => 't', 1);
+    assert.equal(failed.status, 'failed');
+    assert.match(String(failed.error), /repository not found/);
+    await assert.rejects(syncer.sync('../x', async () => 't', 0), /owner\/repo/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
