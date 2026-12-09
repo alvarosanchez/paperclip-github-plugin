@@ -2519,9 +2519,19 @@ async function assertPrivateMirrorAllowed(
 
 let privateMirrorSyncer: PrivateMirrorSyncer | undefined;
 
-/** Mirrors live under <Paperclip home>/.cache/github-private-mirrors, which an agent's sandbox can mount read-only. */
+/**
+ * Mirrors live under <PAPERCLIP_HOME, or else the worker's home directory>/.cache/github-private-mirrors,
+ * which an agent's sandbox can mount read-only. Plugin workers do not always get PAPERCLIP_HOME, so this
+ * does not fall back to <home>/.paperclip as getPaperclipHomeDirectory does: in the Docker image the home
+ * directory is the Paperclip home (/paperclip), the same folder the agents see as PAPERCLIP_HOME.
+ */
+export function getPrivateMirrorRoot(env: NodeJS.ProcessEnv = process.env, home: () => string = homedir): string {
+  const base = env.PAPERCLIP_HOME?.trim() || home();
+  return join(resolve(base), '.cache', 'github-private-mirrors');
+}
+
 function getPrivateMirrorSyncer(): PrivateMirrorSyncer {
-  privateMirrorSyncer ??= new PrivateMirrorSyncer(join(getPaperclipHomeDirectory() ?? process.cwd(), '.cache', 'github-private-mirrors'));
+  privateMirrorSyncer ??= new PrivateMirrorSyncer(getPrivateMirrorRoot());
   return privateMirrorSyncer;
 }
 
