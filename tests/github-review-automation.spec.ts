@@ -67,6 +67,18 @@ test('pull request events run the classification and the review policy, as the w
   }, 'cliponaut'), undefined);
 });
 
+test('the App\'s own reviews reclassify before the review policy runs', () => {
+  const payload = { action: 'submitted', repository, pull_request: { number: 5 }, review: { user: { login: 'cliponaut[bot]' } } };
+  assert.deepEqual(
+    describeGitHubReviewWork(config, 'pull_request_review', payload, 'cliponaut')?.jobs,
+    [{ command: 'event', repository: repository.full_name, number: 5, payload }, { command: 'review', repository: repository.full_name, number: 5 }]
+  );
+  const dismissed = { ...payload, action: 'dismissed' };
+  assert.equal(describeGitHubReviewWork(config, 'pull_request_review', dismissed, 'cliponaut')?.jobs[0].command, 'event');
+  const person = { ...payload, review: { user: { login: 'sdelamo' } } };
+  assert.deepEqual(describeGitHubReviewWork(config, 'pull_request_review', person, 'cliponaut')?.jobs.map((job) => job.command), ['review']);
+});
+
 test('reviews, issues and finished checks of other apps are picked up; the App\'s own checks are not', () => {
   assert.deepEqual(
     describeGitHubReviewWork(config, 'pull_request_review', { action: 'submitted', repository, pull_request: { number: 5 } }, 'cliponaut')?.jobs,

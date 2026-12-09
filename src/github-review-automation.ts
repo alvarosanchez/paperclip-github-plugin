@@ -202,7 +202,21 @@ export function describeGitHubReviewWork(
 
   if (event === 'pull_request_review' && isRecord(payload.pull_request) && REVIEW_ACTIONS.has(action)) {
     const number = typeof payload.pull_request.number === 'number' ? payload.pull_request.number : undefined;
-    return number && wants('review') ? { jobs: [{ command: 'review', repository, number }] } : undefined;
+    if (!number) {
+      return undefined;
+    }
+    const jobs: GitHubReviewJob[] = [];
+    // The App's own reviews can carry the tier its AI reviewer assessed (or take it back when dismissed
+    // or superseded), so they reclassify the pull request first. Jev is not asked again: the script
+    // treats a review event as one that changes nothing Jev reads.
+    const reviewer = isRecord(payload.review) && isRecord(payload.review.user) ? asString(payload.review.user.login)?.toLowerCase() : undefined;
+    if (wants('event') && appSlug !== undefined && reviewer === `${appSlug.toLowerCase()}[bot]` && payload.pull_request.draft !== true) {
+      jobs.push({ command: 'event', repository, number, payload });
+    }
+    if (wants('review')) {
+      jobs.push({ command: 'review', repository, number });
+    }
+    return jobs.length > 0 ? { jobs } : undefined;
   }
 
   if (event === 'issues' && isRecord(payload.issue) && ISSUE_ACTIONS.has(action) && wants('issue')) {

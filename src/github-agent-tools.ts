@@ -496,7 +496,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'submit_pull_request_review',
     displayName: 'Submit Pull Request Review',
-    description: 'Submit a pull request review as COMMENT, REQUEST_CHANGES or APPROVE, optionally with inline comments on changed lines. APPROVE requires commitId, so the approval applies only to the commit that was reviewed. GitHub refuses an approval of a pull request opened by the same identity. Provide only the human-facing body.',
+    description: 'Submit a pull request review as COMMENT, REQUEST_CHANGES or APPROVE, optionally with inline comments on changed lines. APPROVE requires commitId, so the approval applies only to the commit that was reviewed. With APPROVE, riskTier records the risk tier you assessed for that commit, which the risk-tier check then applies (never below its fixed floors). GitHub refuses an approval of a pull request opened by the same identity. Provide only the human-facing body.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -518,6 +518,17 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
         commitId: {
           type: 'string',
           description: 'Optional head commit SHA the review applies to. GitHub rejects inline comments when this does not match the reviewed diff; omit to review the current head.'
+        },
+        riskTier: {
+          type: 'string',
+          enum: ['T0', 'T1', 'T2'],
+          description: 'Only with APPROVE: the risk tier you assessed for the reviewed commit from its whole diff. The risk-tier check makes it the pull request\'s tier, up or down, never below its fixed floors.'
+        },
+        riskTierReason: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 300,
+          description: 'Required with riskTier: one sentence on why the diff has that tier, naming what any T2 trigger (path, label, classifier) actually changes.'
         },
         comments: {
           type: 'array',
