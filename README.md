@@ -148,6 +148,18 @@ The App needs *Issues* read and write and the *Issues* and *Pull requests* event
 
 The worker needs `python3` 3.11 or later. The App needs *Checks* read and write, *Pull requests* and *Issues* read and write, *Contents* read and write (to merge and delete sync branches), *Commit statuses* read, and the *Pull request*, *Pull request review*, *Issues*, *Check suite*, *Check run* and *Status* events.
 
+### Scheduled workflows
+
+`githubScheduledWorkflowsByCompanyId` replaces a nightly cron in every repository, which takes a runner whether or not anything changed. Once a UTC day, at or after `hourUtc`, the `workflows.scheduled` job dispatches `workflow` on the default branch of each repository of the installation that matches `repositories` (not archived, and not private unless `skipPrivateRepositories` is false), unless the workflow's newest run there is for the branch's current head and succeeded or is still running. Repositories without the workflow are skipped. Shadow mode, the default, only logs. The workflow needs a `workflow_dispatch` trigger, and the App needs Actions write.
+
+```json
+{
+  "<company id>": [
+    { "id": "snapshots", "workflow": "publish-snapshot.yml", "repositories": ["micronaut-projects/*"], "hourUtc": 23, "mode": "enforce" }
+  ]
+}
+```
+
 ### Comment workflows
 
 `githubCommentWorkflowsByCompanyId` replaces an `issue_comment` trigger, which starts a workflow run for every comment on every issue and pull request only to skip it. When someone with write access posts a new pull request comment whose first word is `command` (such as `/sonar`, optionally followed by the full 40 character SHA they reviewed), the plugin dispatches `workflow` on the default branch with the inputs `pr`, `sha` (empty when none was given) and `requested_by`, and reacts with eyes. An abbreviated SHA gets a reply instead, and comments from anyone else are ignored. Shadow mode, the default, only logs. The App needs Actions write and the *Issue comment* event.
