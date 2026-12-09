@@ -98,6 +98,7 @@ import {
   normalizeGitHubAppPrivateKey
 } from './github-app-auth.ts';
 import { parseRepositoryReference, type ParsedRepositoryReference } from './github-repo.ts';
+import { PRIVATE_MIRROR_MAX_WAIT_SECONDS, PrivateMirrorSyncer } from './github-private-mirror.ts';
 
 const SETTINGS_SCOPE = {
   scopeKind: 'instance' as const,
@@ -226,8 +227,8 @@ interface GitHubSyncConfig {
   /** Secret holding the build sandbox runner's bearer token, per company. */
   sandboxRunnerTokenRefs?: GitHubTokenRefs;
   /**
-   * Company id to the repositories (`owner/repo`) whose contents an agent may read through
-   * `get_repository_read_token`, for private repositories the anonymous clones cannot reach.
+   * Company id to the private repositories (`owner/repo`) the worker mirrors for agents through
+   * `sync_private_mirror`, because anonymous clones cannot reach them.
    */
   githubReadTokenRepositoriesByCompanyId?: Record<string, string[]>;
 }
@@ -2375,21 +2376,43 @@ function normalizeGitHubReadTokenRepositoriesByCompanyId(value: unknown): Record
 }
 
 /**
- * Mints a token that can only read the contents of one repository, for scripts that clone a
- * private repository. It is never cached: each call gets its own token, valid for an hour at most.
+ * Mints a token that can only read the contents of one repository, for the worker's own fetch into
+ * a private mirror. It never leaves the worker, and is never cached.
  */
-async function createGitHubRepositoryReadToken(
+async function assertPrivateMirrorAllowed(
   ctx: PluginSetupContext,
   companyId: string | undefined,
   repository: ParsedRepositoryReference
-): Promise<{ token: string; expiresAt: number }> {
+): Promise<GitHubSyncConfig> {
   const config = await getResolvedConfig(ctx, companyId);
   const normalizedCompanyId = normalizeCompanyId(companyId);
   const fullName = `${repository.owner}/${repository.repo}`.toLowerCase();
   const allowed = normalizedCompanyId ? config.githubReadTokenRepositoriesByCompanyId?.[normalizedCompanyId] ?? [] : [];
   if (!allowed.includes(fullName)) {
-    throw new Error(`${fullName} is not listed in githubReadTokenRepositoriesByCompanyId for this company, so no read token is issued for it.`);
+    throw new Error(`${fullName} is not listed in githubReadTokenRepositoriesByCompanyId for this company, so the plugin does not mirror it.`);
   }
+  return config;
+}
+
+let privateMirrorSyncer: PrivateMirrorSyncer | undefined;
+
+/** Mirrors live under <Paperclip home>/.cache/github-private-mirrors, which an agent's sandbox can mount read-only. */
+function getPrivateMirrorSyncer(): PrivateMirrorSyncer {
+  privateMirrorSyncer ??= new PrivateMirrorSyncer(join(getPaperclipHomeDirectory() ?? process.cwd(), '.cache', 'github-private-mirrors'));
+  return privateMirrorSyncer;
+}
+
+/** Test hook: mirrors under another root, or with a fake git. */
+export function setPrivateMirrorSyncerForTests(syncer: PrivateMirrorSyncer | undefined): void {
+  privateMirrorSyncer = syncer;
+}
+
+async function createGitHubRepositoryReadToken(
+  ctx: PluginSetupContext,
+  companyId: string | undefined,
+  repository: ParsedRepositoryReference
+): Promise<{ token: string; expiresAt: number }> {
+  const config = await assertPrivateMirrorAllowed(ctx, companyId, repository);
   const app = getConfiguredGitHubApp(config, companyId);
   if (!app) {
     throw new Error('Repository read tokens need GitHub App authentication for this company.');
@@ -5764,24 +5787,30 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
   );
 
   ctx.tools.register(
-    'get_repository_read_token',
-    getGitHubAgentToolDeclaration('get_repository_read_token'),
+    'sync_private_mirror',
+    getGitHubAgentToolDeclaration('sync_private_mirror'),
     async (params, runCtx) => executeGitHubTool(async () => {
       const input = getToolInputRecord(params);
       const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
-      const { token, expiresAt } = await createGitHubRepositoryReadToken(ctx, runCtx.companyId, repository);
-      const expires = new Date(expiresAt).toISOString();
-      ctx.logger.info('Issued a repository read token.', {
-        companyId: runCtx.companyId,
-        agentId: runCtx.agentId,
-        repository: formatRepositoryLabel(repository),
-        expiresAt: expires
-      });
-      // The token stays out of the text: a script reads it from data and keeps it out of the model's view.
-      return buildToolSuccessResult(
-        `Issued a read-only token for ${formatRepositoryLabel(repository)}, valid until ${expires}.`,
-        { repository: formatRepositoryLabel(repository), token, expiresAt: expires }
+      const waitSeconds = typeof input.waitSeconds === 'number' && Number.isFinite(input.waitSeconds)
+        ? input.waitSeconds
+        : PRIVATE_MIRROR_MAX_WAIT_SECONDS;
+      // Refuse before starting anything when the repository is not listed.
+      await assertPrivateMirrorAllowed(ctx, runCtx.companyId, repository);
+      const state = await getPrivateMirrorSyncer().sync(
+        formatRepositoryLabel(repository),
+        async () => (await createGitHubRepositoryReadToken(ctx, runCtx.companyId, repository)).token,
+        waitSeconds
       );
+      const label = formatRepositoryLabel(repository);
+      const content = state.status === 'ready'
+        ? `The mirror of ${label} is up to date at ${state.mirrorPath}.`
+        : state.status === 'syncing'
+          ? `The mirror of ${label} is still syncing; call again to keep waiting.`
+          : `Syncing the mirror of ${label} failed: ${state.error ?? 'unknown error'}.`;
+      return state.status === 'failed'
+        ? { error: content, data: state }
+        : buildToolSuccessResult(content, state);
     })
   );
 
