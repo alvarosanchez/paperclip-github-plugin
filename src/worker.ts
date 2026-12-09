@@ -5282,6 +5282,19 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         }
       });
       const headRepository = response.data.head.repo?.full_name ?? undefined;
+      const appSlug = getConfiguredGitHubApp(await getResolvedConfig(ctx, runCtx.companyId), runCtx.companyId)?.slug;
+      const ownLogin = appSlug ? `${appSlug}[bot]`.toLowerCase() : undefined;
+      // The App's own reviews let an agent with no local state see what it already reviewed.
+      const ownReviews = ownLogin
+        ? reviews
+          .filter((review) => review.user?.login?.toLowerCase() === ownLogin)
+          .map((review) => ({
+            state: review.state,
+            commitId: review.commit_id ?? undefined,
+            submittedAt: review.submitted_at ?? undefined,
+            bodyStart: (review.body ?? '').slice(0, 200)
+          }))
+        : [];
 
       return buildToolSuccessResult(
         `Loaded pull request #${response.data.number} from ${formatRepositoryLabel(target.repository)}.`,
@@ -5305,6 +5318,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
             authorLogin: response.data.user?.login ?? undefined,
             labels: (response.data.labels ?? []).map((label) => label.name).filter(Boolean),
             approvedBy: listPeopleWhoApprove(reviews),
+            ownReviews,
             requestedReviewers: (response.data.requested_reviewers ?? []).map((reviewer) => reviewer?.login ?? '').filter(Boolean),
             requestedTeams: (response.data.requested_teams ?? []).map((team) => team?.slug ?? '').filter(Boolean),
             ciState: snapshot.ciState,

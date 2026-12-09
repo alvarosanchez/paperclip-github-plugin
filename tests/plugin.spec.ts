@@ -4830,3 +4830,42 @@ test('get_repository_read_token mints a contents:read token for one listed repos
     globalThis.fetch = originalFetch;
   }
 });
+
+test('get_pull_request lists the App\'s own reviews, so an agent without local state knows what it reviewed', async () => {
+  const { harness } = await createGitHubWebhookHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/graphql') {
+      return graphqlResponse({ repository: { pullRequest: { number: 7, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: null, reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }, commits: { nodes: [] } } } });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7') {
+      return jsonResponse({
+        number: 7, title: 'Fix', body: '', html_url: 'https://github.com/paperclipai/example-repo/pull/7', state: 'open', draft: false, merged: false,
+        mergeable: true, mergeable_state: 'clean', node_id: 'PR_node', user: { login: 'octocat' }, labels: [],
+        head: { ref: 'fix', sha: 'b'.repeat(40), repo: { full_name: 'paperclipai/example-repo' } },
+        base: { ref: 'main', repo: { full_name: 'paperclipai/example-repo' } }
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7/reviews') {
+      return jsonResponse([
+        { state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-09T10:00:00Z', body: 'Security review: 1 blocking', user: { login: 'Cliponaut[bot]', type: 'Bot' } },
+        { state: 'APPROVED', commit_id: 'b'.repeat(40), user: { login: 'alice', type: 'User' } },
+        { state: 'APPROVED', commit_id: 'b'.repeat(40), submitted_at: '2026-12-09T11:00:00Z', body: 'x'.repeat(300), user: { login: 'cliponaut[bot]', type: 'Bot' } }
+      ]);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  try {
+    const result = await harness.executeTool('get_pull_request', { repository: 'paperclipai/example-repo', pullRequestNumber: 7 }, { companyId: 'company-1', projectId: '' });
+    assert.ok(!result.error, result.error);
+    const { ownReviews } = (result.data as { pullRequest: { ownReviews: Array<{ state: string; commitId: string; bodyStart: string }> } }).pullRequest;
+    assert.deepEqual(ownReviews.map((review) => [review.state, review.commitId]), [['CHANGES_REQUESTED', 'a'.repeat(40)], ['APPROVED', 'b'.repeat(40)]]);
+    assert.equal(ownReviews[1].bodyStart.length, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
