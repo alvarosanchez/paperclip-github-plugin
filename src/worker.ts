@@ -61,7 +61,7 @@ import {
   type GitHubReviewJob,
   type GitHubReviewOctokit
 } from './github-review-automation.ts';
-import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
+import { GITHUB_WAKE_RECONCILE_JOB_KEY, parseGitHubWakeIssueOriginId, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
   GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY,
   isGitHubScheduledWorkflowDue,
@@ -2193,10 +2193,78 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   }
 }
 
+/** The body a review starts with when the AI reviewer gives up on a commit; the review policy reads it. */
+const GITHUB_UNFINISHED_REVIEW = 'AI review could not finish';
+
+/**
+ * Tells people on GitHub that the plugin gave up on a wake that failed on every attempt, so the item
+ * does not wait on nobody: it removes the route's `addLabels` (the agent is no longer on it), adds its
+ * `giveUpLabels`, and comments once. On a pull request a review route (`ci_completed`, not the App's
+ * own pull requests) posts a comment-only review on the head that starts with "AI review could not
+ * finish", which the review policy reads as an unavailable AI pass, so maintainers decide.
+ */
+async function giveUpGitHubWake(
+  ctx: PluginSetupContext,
+  companyId: string,
+  wake: { issueId: string; originId: string; attempts: number }
+): Promise<void> {
+  const origin = parseGitHubWakeIssueOriginId(wake.originId);
+  if (!origin) {
+    return;
+  }
+  const config = await getResolvedConfig(ctx, companyId);
+  const route = (config.githubEventRoutesByCompanyId?.[companyId] ?? []).find((entry) => entry.id === origin.routeId);
+  if (!route) {
+    return;
+  }
+  const appSlug = config.githubAppsByCompanyId?.[companyId]?.slug;
+  const repository = requireRepositoryReference(`https://github.com/${origin.repository}`);
+  const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_wake_give_up', repositoryUrl: repository.url });
+  const target = { owner: repository.owner, repo: repository.repo, headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION } };
+  const { data: item } = await octokit.rest.issues.get({ ...target, issue_number: origin.number });
+  if (item.state !== 'open') {
+    return;
+  }
+  const present = new Set((item.labels ?? []).map((label) => (typeof label === 'string' ? label : label.name ?? '').toLowerCase()));
+  for (const label of route.addLabels) {
+    if (!present.has(label.toLowerCase())) {
+      continue;
+    }
+    try {
+      await octokit.rest.issues.removeLabel({ ...target, issue_number: origin.number, name: label });
+    } catch (error) {
+      ctx.logger.warn('A given-up wake\'s label could not be removed.', { companyId, route: route.id, item: `${origin.repository}#${origin.number}`, label, error: getErrorMessage(error) });
+    }
+  }
+  const giveUpLabels = (route.giveUpLabels ?? []).filter((label) => !present.has(label.toLowerCase()));
+  if (giveUpLabels.length > 0) {
+    await octokit.rest.issues.addLabels({ ...target, issue_number: origin.number, labels: giveUpLabels });
+  }
+
+  const retry = appSlug ? ` Mention @${appSlug} to try again.` : '';
+  if (item.pull_request && route.event === 'ci_completed' && !route.ownPullRequestsOnly) {
+    const { data: pullRequest } = await octokit.rest.pulls.get({ ...target, pull_number: origin.number });
+    await octokit.rest.pulls.createReview({
+      ...target,
+      pull_number: origin.number,
+      commit_id: pullRequest.head.sha,
+      event: 'COMMENT',
+      body: `${GITHUB_UNFINISHED_REVIEW}: the review run failed on every attempt (${wake.attempts}), so a maintainer decides.${retry}`
+    });
+  } else {
+    await octokit.rest.issues.createComment({
+      ...target,
+      issue_number: origin.number,
+      body: `The agent working on this (${route.id}) failed on every attempt (${wake.attempts}), so a maintainer needs to take it from here.`
+    });
+  }
+  ctx.logger.info('A given-up GitHub wake was handed to people on GitHub.', { companyId, route: route.id, item: `${origin.repository}#${origin.number}`, issueId: wake.issueId });
+}
+
 async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
   for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
     try {
-      const summary = await reconcileGitHubWakeIssues(ctx, companyId);
+      const summary = await reconcileGitHubWakeIssues(ctx, companyId, new Date(), (wake) => giveUpGitHubWake(ctx, companyId, wake));
       if (summary.rewoken > 0 || summary.blocked > 0 || summary.failed > 0) {
         ctx.logger.info('GitHub wake issues reconciled.', { companyId, ...summary });
       }

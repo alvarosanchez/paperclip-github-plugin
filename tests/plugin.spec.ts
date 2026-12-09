@@ -4184,15 +4184,20 @@ async function createWakeIssueHarness() {
   const wake = (headSha: string, at: Date) => wakeIssues.wakeGitHubAgentThroughIssue(harness.ctx, {
     companyId: 'company-1', route, subject: subject(headSha), prompt: 'Review it.', reason: 'github:ci_completed.completed'
   }, at);
-  const sweep = (at: Date) => wakeIssues.reconcileGitHubWakeIssues(harness.ctx, 'company-1', at);
+  const givenUp: Array<{ originId: string; attempts: number }> = [];
+  const sweep = (at: Date) => wakeIssues.reconcileGitHubWakeIssues(harness.ctx, 'company-1', at, async ({ originId, attempts }) => {
+    givenUp.push({ originId, attempts });
+  });
   const status = async (issueId: string) => (await harness.ctx.issues.get(issueId, 'company-1'))!.status;
-  return { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues };
+  return { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues, givenUp };
 }
 
 test('The wake sweep retries failed or lost runs with backoff and blocks a wake after three attempts', async () => {
-  const { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues } = await createWakeIssueHarness();
+  const { harness, wakes, runs, wake, sweep, status, minutes, start, wakeIssues, givenUp } = await createWakeIssueHarness();
   const { issueId } = await wake('aaaaaaa1', start);
   assert.deepEqual(wakes, [`${issueId}:github:ci_completed.completed`]);
+  assert.deepEqual(wakeIssues.parseGitHubWakeIssueOriginId('review|paperclipai/example-repo#7'), { routeId: 'review', repository: 'paperclipai/example-repo', number: 7 });
+  assert.equal(wakeIssues.parseGitHubWakeIssueOriginId('nonsense'), undefined);
 
   assert.equal((await sweep(minutes(5))).rewoken, 0, 'too early after the first wake');
   runs.set(issueId, [{ status: 'running', finishedAt: null }]);
@@ -4211,7 +4216,9 @@ test('The wake sweep retries failed or lost runs with backoff and blocks a wake 
   const exhausted = await sweep(minutes(80));
   assert.deepEqual([exhausted.rewoken, exhausted.blocked], [0, 1]);
   assert.equal(await status(issueId), 'blocked');
+  assert.deepEqual(givenUp, [{ originId: 'review|paperclipai/example-repo#7', attempts: 3 }], 'people on GitHub are told once');
   assert.equal((await sweep(minutes(500))).rewoken, 0, 'an exhausted wake stays blocked');
+  assert.equal(givenUp.length, 1, 'a blocked wake is not reported again');
 
   // A person reopens the blocked wake: it is woken on the next sweep and gets three more attempts.
   await harness.ctx.issues.update(issueId, { status: 'todo' }, 'company-1');
