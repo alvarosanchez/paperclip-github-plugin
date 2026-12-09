@@ -111,7 +111,7 @@ async function requestAsApp<T>(
   appId: string,
   privateKey: string,
   path: string,
-  init: { method?: string } = {}
+  init: { method?: string; body?: unknown } = {}
 ): Promise<T> {
   const response = await fetchImpl(`${GITHUB_API_BASE_URL}${path}`, {
     method: init.method ?? 'GET',
@@ -119,8 +119,10 @@ async function requestAsApp<T>(
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${createGitHubAppJwt(appId, privateKey)}`,
       'X-GitHub-Api-Version': GITHUB_API_VERSION,
-      'User-Agent': 'paperclip-github-plugin'
-    }
+      'User-Agent': 'paperclip-github-plugin',
+      ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+    },
+    ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {})
   });
 
   if (!response.ok) {
@@ -180,16 +182,27 @@ export async function describeGitHubApp(
   };
 }
 
+/**
+ * Narrows an installation token to some of the installation's repositories and fewer permissions
+ * than the App has, for a token that leaves the worker.
+ */
+export interface GitHubInstallationTokenScope {
+  /** Repository names, without the owner. */
+  repositories: string[];
+  permissions: Record<string, 'read' | 'write'>;
+}
+
 export async function createGitHubInstallationToken(
   fetchImpl: FetchLike,
-  credentials: GitHubAppCredentials
+  credentials: GitHubAppCredentials,
+  scope?: GitHubInstallationTokenScope
 ): Promise<GitHubInstallationToken> {
   const response = await requestAsApp<{ token?: unknown; expires_at?: unknown }>(
     fetchImpl,
     credentials.appId,
     credentials.privateKey,
     `/app/installations/${credentials.installationId}/access_tokens`,
-    { method: 'POST' }
+    { method: 'POST', ...(scope ? { body: { repositories: scope.repositories, permissions: scope.permissions } } : {}) }
   );
   const token = typeof response.token === 'string' ? response.token : '';
   const expiresAt = typeof response.expires_at === 'string' ? Date.parse(response.expires_at) : Number.NaN;

@@ -3553,7 +3553,7 @@ test('mergePluginConfig sets and removes GitHub App credentials per company', ()
 });
 
 
-async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unknown>> = []) {
+async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unknown>> = [], extraConfig: Record<string, unknown> = {}) {
   const { generateKeyPairSync, createHmac } = await import('node:crypto');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -3570,7 +3570,8 @@ async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unkn
           { id: 'triage', event: 'issues', agentId: 'agent-triage' },
           ...extraRoutes
         ]
-      }
+      },
+      ...extraConfig
     }
   });
   harness.seed({
@@ -4789,6 +4790,42 @@ test('the backlog job wakes a ci_completed route only for pull requests whose CI
     assert.equal(invocations.length, 1);
     assert.equal(invocations[0].agentId, 'agent-reviewer');
     assert.match(invocations[0].prompt, /^GitHub event: ci_completed\.completed[\s\S]*Pull request: #12 /);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_repository_read_token mints a contents:read token for one listed repository only', async () => {
+  const { harness } = await createGitHubWebhookHarness([], {
+    githubReadTokenRepositoriesByCompanyId: { 'company-1': ['paperclipai/Private-Repo', 'paperclipai/*'] }
+  });
+  const originalFetch = globalThis.fetch;
+  const mints: unknown[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      mints.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+      return jsonResponse({ token: `ghs_scoped_${mints.length}`, expires_at: '2026-12-09T11:00:00Z' }, 201);
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+    assert.ok(!result.error, String(result.error));
+    assert.deepEqual(mints, [{ repositories: ['private-repo'], permissions: { contents: 'read' } }]);
+    assert.equal((result.data as { token: string }).token, 'ghs_scoped_1');
+    assert.equal((result.data as { expiresAt: string }).expiresAt, '2026-12-09T11:00:00.000Z');
+    assert.doesNotMatch(String(result.content), /ghs_/, 'the token stays out of the text');
+
+    const again = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+    assert.equal((again.data as { token: string }).token, 'ghs_scoped_2', 'each call mints its own token');
+
+    for (const repository of ['paperclipai/example-repo', 'other/private-repo']) {
+      const refused = await harness.executeTool('get_repository_read_token', { repository }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+      assert.match(String(refused.error), /not listed in githubReadTokenRepositoriesByCompanyId/);
+    }
+    assert.equal(mints.length, 2, 'unlisted repositories, wildcards included, get nothing');
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -103,6 +103,15 @@ export const manifest: PaperclipPluginManifestV1 = {
           items: { type: 'object' }
         }
       },
+      githubReadTokenRepositoriesByCompanyId: {
+        type: 'object',
+        title: 'Repository Read Tokens',
+        description: 'Company id to the repositories (owner/repo, no wildcards) whose contents an agent with the get_repository_read_token tool may read, such as private repositories a review script clones.',
+        additionalProperties: {
+          type: 'array',
+          items: { type: 'string' }
+        }
+      },
       githubIssueFieldsByCompanyId: {
         type: 'object',
         title: 'GitHub Issue Fields',

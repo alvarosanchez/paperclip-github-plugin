@@ -918,6 +918,19 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
     }
   },
   {
+    name: 'get_repository_read_token',
+    displayName: 'Get Repository Read Token',
+    description: 'Mint a GitHub token that can only read the contents of one repository, valid for at most an hour, for a script that clones a private repository. Only repositories the plugin config lists in githubReadTokenRepositoriesByCompanyId are allowed. Call it from a script, never print the token, and never put it in a comment, memory or file.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository'],
+      properties: {
+        repository: repositoryProperty
+      }
+    }
+  },
+  {
     name: 'run_in_sandbox',
     displayName: 'Run In Build Sandbox',
     description: 'Run Gradle tasks for one commit of the repository in a fresh, network-restricted build sandbox, and wait up to waitSeconds for the result: status (queued, running, passed, failed, error, timeout), exit code, failed tests and the end of the log. Push the code to one of your agent branches first; the sandbox runs what is on GitHub.',
