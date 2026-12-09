@@ -2163,7 +2163,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
           continue;
         }
         try {
-          const { issueId, runId } = await wakeGitHubAgentThroughIssue(ctx, {
+          const { issueId, runId, folded } = await wakeGitHubAgentThroughIssue(ctx, {
             companyId: company.companyId,
             route,
             subject,
@@ -2171,7 +2171,7 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
             reason: `github:${subject.event}.${subject.action}`
           });
           await addGitHubRouteLabels(ctx, company.companyId, route, subject);
-          ctx.logger.info('GitHub event woke an agent.', {
+          ctx.logger.info(folded ? 'GitHub event joined a wake still waiting for its run.' : 'GitHub event woke an agent.', {
             companyId: company.companyId,
             route: route.id,
             agentId: route.agentId,
