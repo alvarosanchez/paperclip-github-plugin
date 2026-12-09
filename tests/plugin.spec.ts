@@ -4967,3 +4967,10 @@ test('get_pull_request lists the App\'s own reviews, so an agent without local s
     globalThis.fetch = originalFetch;
   }
 });
+
+test('private mirrors live under PAPERCLIP_HOME, or the worker home itself, never <home>/.paperclip', async () => {
+  const { getPrivateMirrorRoot } = await importFreshWorkerModule();
+  assert.equal(getPrivateMirrorRoot({ PAPERCLIP_HOME: '/srv/paperclip' }, () => '/home/node'), '/srv/paperclip/.cache/github-private-mirrors');
+  assert.equal(getPrivateMirrorRoot({}, () => '/paperclip'), '/paperclip/.cache/github-private-mirrors');
+  assert.equal(getPrivateMirrorRoot({ PAPERCLIP_HOME: '  ' }, () => '/paperclip'), '/paperclip/.cache/github-private-mirrors');
+});
