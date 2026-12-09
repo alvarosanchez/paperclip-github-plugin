@@ -99,6 +99,7 @@ import {
   normalizeGitHubAppPrivateKey
 } from './github-app-auth.ts';
 import { parseRepositoryReference, type ParsedRepositoryReference } from './github-repo.ts';
+import { withInvocationScopeRetry } from './invocation-scope-retry.ts';
 import { PRIVATE_MIRROR_MAX_WAIT_SECONDS, PrivateMirrorSyncer } from './github-private-mirror.ts';
 
 const SETTINGS_SCOPE = {
@@ -6920,7 +6921,11 @@ const plugin = definePlugin({
       configKeys: Object.keys(isPlainRecord(newConfig) ? newConfig : {})
     });
   },
-  async setup(ctx) {
+  async setup(hostCtx) {
+    // Webhook and job handlers run outside a host invocation; see invocation-scope-retry.ts.
+    const ctx = withInvocationScopeRetry(hostCtx, {
+      onRetry: (details) => hostCtx.logger.debug('Retrying a host call refused for a missing invocation scope.', details)
+    });
     pluginRuntimeContext = ctx;
 
     ctx.data.register('settings.registration', async (input) => {
