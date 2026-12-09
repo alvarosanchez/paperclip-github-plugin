@@ -360,6 +360,12 @@ test('with required checks on the base branch, only those decide', async () => {
     [{ context: 'license/cla', state: 'success' }], required).state, 'passed');
   assert.equal(readGitHubChecksVerdict([run(1, 'Java CI passed', 'success', 99)], [{ context: 'license/cla', state: 'success' }], required).state, 'waiting');
   assert.equal(readGitHubChecksVerdict([run(1, 'Java CI passed', 'failure', 15368)], [], required).state, 'failed');
+  // A stale failed run of the same name from another app (an old workflow) makes GitHub refuse the merge.
+  const pinned = [{ context: 'review-policy', integrationId: 5956191 }];
+  const shadowed = readGitHubChecksVerdict([run(1, 'review-policy', 'failure', 15368), run(2, 'review-policy', 'success', 5956191)], [], pinned);
+  assert.equal(shadowed.state, 'failed');
+  assert.match(shadowed.reason, /another app/);
+  assert.equal(readGitHubChecksVerdict([run(1, 'review-policy', 'skipped', 15368), run(2, 'review-policy', 'success', 5956191)], [], pinned).state, 'passed');
 
   const rules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Java CI passed', integration_id: 15368 }] } }];
   const merged = fakeOctokit({}, syncPullRequest, { rules, runs: [run(1, 'Java CI passed', 'success', 15368), run(2, 'sonar', 'failure', 9)] });
