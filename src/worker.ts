@@ -4480,6 +4480,35 @@ function prepareOptionalAgentBody(body: string): string | undefined {
 
 type PullRequestReviewEvent = 'COMMENT' | 'REQUEST_CHANGES' | 'APPROVE';
 
+/** The marker the template's risk-tier.py reads from an AI reviewer's approval (AI_TIER_MARKER). */
+const AI_RISK_TIER_MARKER = /<!--\s*ai-risk-tier:[\s\S]*?-->/g;
+
+/**
+ * Adds the tier the AI reviewer assessed to an approving review: a visible line, and the marker
+ * the risk-tier check applies. Markers the agent wrote itself are removed, so only the tool's
+ * arguments can set one, and only on an approval.
+ */
+export function withAiRiskTier(body: string, event: PullRequestReviewEvent, tier?: string, reason?: string): string {
+  const stripped = body.replace(AI_RISK_TIER_MARKER, '').trim();
+  if (tier === undefined) {
+    if (reason !== undefined) {
+      throw new Error('riskTierReason needs riskTier.');
+    }
+    return stripped;
+  }
+  if (tier !== 'T0' && tier !== 'T1' && tier !== 'T2') {
+    throw new Error('riskTier must be T0, T1 or T2.');
+  }
+  if (event !== 'APPROVE') {
+    throw new Error('riskTier is only accepted with APPROVE: a tier holds only together with an approval of the reviewed commit.');
+  }
+  const why = (reason ?? '').replace(/<!--|-->/g, '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!why) {
+    throw new Error('riskTier needs riskTierReason.');
+  }
+  return `${stripped}\n\nAI risk tier: ${tier}. ${why}\n\n<!-- ai-risk-tier: ${tier}; reason: ${why} -->`;
+}
+
 interface PullRequestReviewCommentInput {
   path: string;
   line: number;
@@ -6442,11 +6471,16 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const input = getToolInputRecord(params);
       const event = normalizePullRequestReviewEvent(input.event);
       const comments = normalizePullRequestReviewComments(input.comments);
-      const body = prepareAgentBody(String(input.body ?? ''));
       const commitId = normalizeOptionalToolString(input.commitId);
       if (event === 'APPROVE' && !commitId) {
         throw new Error('APPROVE requires commitId, the head commit that was reviewed.');
       }
+      const body = withAiRiskTier(
+        prepareAgentBody(String(input.body ?? '')),
+        event,
+        normalizeOptionalToolString(input.riskTier),
+        normalizeOptionalToolString(input.riskTierReason)
+      );
       const target = await resolveGitHubPullRequestToolTarget(ctx, runCtx, input);
       const octokit = await createAgentToolOctokit(runCtx, 'submit_pull_request_review', target.repository);
       const response = await octokit.rest.pulls.createReview({
