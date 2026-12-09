@@ -4,6 +4,7 @@ import type { PaperclipPluginManifestV1 } from '@paperclipai/plugin-sdk';
 import { GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, GITHUB_WAKE_RECONCILE_SCHEDULE } from './github-wake-issues.ts';
 import { GITHUB_BACKLOG_JOB_KEY, GITHUB_BACKLOG_SCHEDULE } from './github-backlog.ts';
+import { GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, GITHUB_SCHEDULED_WORKFLOWS_SCHEDULE } from './github-scheduled-workflows.ts';
 import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
 import { GITHUB_SYNC_PLUGIN_ID } from './plugin-id.ts';
 
@@ -109,6 +110,26 @@ export const manifest: PaperclipPluginManifestV1 = {
         description: 'Company id to the mapping from type and status labels to GitHub issue Type and Status, kept in step on webhook events.',
         additionalProperties: { type: 'object' }
       },
+      githubScheduledWorkflowsByCompanyId: {
+        type: 'object',
+        title: 'Scheduled Workflows',
+        description: 'Company id to the workflows dispatched once a day, at hourUtc, on the default branch of each matching repository whose head moved since the workflow last succeeded there.',
+        additionalProperties: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              workflow: { type: 'string' },
+              repositories: { type: 'array', items: { type: 'string' } },
+              hourUtc: { type: 'integer', minimum: 0, maximum: 23 },
+              mode: { enum: ['shadow', 'enforce'] },
+              skipPrivateRepositories: { type: 'boolean' }
+            },
+            required: ['id', 'workflow', 'repositories', 'hourUtc']
+          }
+        }
+      },
       githubReviewAutomationByCompanyId: {
         type: 'object',
         title: 'GitHub Review Automation',
@@ -142,6 +163,12 @@ export const manifest: PaperclipPluginManifestV1 = {
       displayName: 'Feed the backlog to agents',
       description: 'Each hour, wakes routes with backlogPerDay for open issues or pull requests that predate them, newest first, up to that many a day.',
       schedule: GITHUB_BACKLOG_SCHEDULE
+    },
+    {
+      jobKey: GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY,
+      displayName: 'Dispatch scheduled workflows',
+      description: 'Once a day per configured workflow, dispatches it on the default branch of each matching repository whose head moved since the workflow last succeeded there.',
+      schedule: GITHUB_SCHEDULED_WORKFLOWS_SCHEDULE
     }
   ],
   webhooks: [
