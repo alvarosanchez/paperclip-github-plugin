@@ -140,14 +140,63 @@ export function renderGitHubWakeIssueTitle(route: GitHubEventRoute, subject: Git
   return `GitHub ${route.id}: ${subject.repository}#${subject.number}${head}`;
 }
 
+const WAKE_ISSUE_DESCRIPTION_FOOTER = [
+  '',
+  '---',
+  'This Paperclip issue tracks one GitHub wake. Set it to done when the work is finished or there is nothing to do.',
+  'If you already finished this work, for example for the same head commit, set the issue to done without repeating it.'
+].join('\n');
+
 export function renderGitHubWakeIssueDescription(prompt: string): string {
-  return [
-    prompt,
-    '',
-    '---',
-    'This Paperclip issue tracks one GitHub wake. Set it to done when the work is finished or there is nothing to do.',
-    'If you already finished this work, for example for the same head commit, set the issue to done without repeating it.'
-  ].join('\n');
+  return `${prompt}\n${WAKE_ISSUE_DESCRIPTION_FOOTER}`;
+}
+
+/** Comment events folded into one queued wake, the first one included, before a new wake is started. */
+export const GITHUB_WAKE_MAX_FOLDED_EVENTS = 20;
+const FOLDED_EVENT_SEPARATOR = '\n\n===\nAnother GitHub event for this item arrived before your run started. Handle it in this same run, together with the ones above:\n\n';
+/** Runs that have not started yet: a wake whose only runs are these has not read its issue. */
+const WAITING_RUN_STATUSES = new Set(['queued', 'scheduled_retry']);
+
+function countFoldedEvents(description: string): number {
+  return description.split(FOLDED_EVENT_SEPARATOR).length;
+}
+
+async function isWaitingToRun(ctx: WakeIssueContext, issueId: string, companyId: string): Promise<boolean> {
+  const { runs } = await ctx.issues.summaries.getOrchestration({ issueId, companyId });
+  const own = runs.filter((run) => run.issueId === issueId);
+  return own.length > 0 && own.every((run) => WAITING_RUN_STATUSES.has(run.status));
+}
+
+/**
+ * Adds a comment event's prompt to a wake of the same route and item that is still waiting for its
+ * run, so a burst of comments (for example a reply to every inline thread of a review) costs one
+ * run instead of one each. Returns the wake's issue id, or undefined when no wake is waiting. The
+ * run is checked again after the write: if it started in between, the agent may have read the
+ * description before the new prompt, so a wake of its own is started instead.
+ */
+async function foldIntoWaitingWake(
+  ctx: WakeIssueContext,
+  companyId: string,
+  originId: string,
+  prompt: string
+): Promise<string | undefined> {
+  const waiting = await listWakeIssues(ctx, { companyId, status: 'todo', originId });
+  for (const issue of waiting.sort((left, right) => toTime(right.createdAt) - toTime(left.createdAt))) {
+    const description = issue.description ?? '';
+    if (!description.endsWith(WAKE_ISSUE_DESCRIPTION_FOOTER) || countFoldedEvents(description) >= GITHUB_WAKE_MAX_FOLDED_EVENTS) {
+      continue;
+    }
+    if (!(await isWaitingToRun(ctx, issue.id, companyId))) {
+      continue;
+    }
+    const prompts = description.slice(0, -WAKE_ISSUE_DESCRIPTION_FOOTER.length).replace(/\n$/, '');
+    await ctx.issues.update(issue.id, { description: renderGitHubWakeIssueDescription(`${prompts}${FOLDED_EVENT_SEPARATOR}${prompt}`) }, companyId);
+    if (await isWaitingToRun(ctx, issue.id, companyId)) {
+      return issue.id;
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 export interface GitHubWakeRequest {
@@ -162,15 +211,32 @@ export interface GitHubWakeRequest {
  * Creates the wake's issue and wakes its agent. If the wakeup fails, the issue is cancelled so a
  * redelivery does not leave two issues for one event. A new CI wake for a pull request then cancels
  * that route's older wakes for the same pull request that have no run yet, since they would review
- * an outdated head. Other events keep every wake, because each carries its own comment or action.
+ * an outdated head. Other events keep every wake, because each carries its own comment or action;
+ * when a wake of the same route and item is still waiting for its run, the event's prompt is added
+ * to that wake instead, so the agent handles them all in one run.
  */
 export async function wakeGitHubAgentThroughIssue(
   ctx: WakeIssueContext,
   request: GitHubWakeRequest,
   now: Date = new Date()
-): Promise<{ issueId: string; runId: string | null }> {
+): Promise<{ issueId: string; runId: string | null; folded?: true }> {
   const { companyId, route, subject } = request;
   const originId = getGitHubWakeIssueOriginId(route, subject);
+
+  if (subject.event !== 'ci_completed') {
+    try {
+      const foldedInto = await foldIntoWaitingWake(ctx, companyId, originId, request.prompt);
+      if (foldedInto) {
+        return { issueId: foldedInto, runId: null, folded: true };
+      }
+    } catch (error) {
+      ctx.logger.warn('A GitHub event could not join a waiting wake; it starts its own.', {
+        companyId,
+        originId,
+        error: errorMessage(error)
+      });
+    }
+  }
 
   const issue = await ctx.issues.create({
     companyId,

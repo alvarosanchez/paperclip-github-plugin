@@ -4320,6 +4320,60 @@ test('The wake sweep retries failed or lost runs with backoff and blocks a wake 
   assert.equal(wakeIssues.GITHUB_WAKE_ISSUE_ORIGIN_KIND, 'plugin:paperclip-github-plugin:operation:wake');
 });
 
+test('Comment wakes join a wake of the same route and item that is still waiting for its run', async () => {
+  const { harness, wakes, runs, wakeIssues } = await createWakeIssueHarness();
+  const route = { id: 'ask-reviewer-inline', event: 'pull_request_review_comment', actions: ['created'], agentId: 'agent-reviewer', repositories: [], includeDrafts: false, includeBotAuthors: false, requiredLabels: [], excludedLabels: [], excludedAuthors: [], requireMention: false } as never;
+  const subject = { event: 'pull_request_review_comment', action: 'created', repository: 'paperclipai/example-repo', kind: 'pull_request', number: 7, authorIsBot: false, draft: false, labels: [] } as never;
+  const comment = (text: string) => wakeIssues.wakeGitHubAgentThroughIssue(harness.ctx, {
+    companyId: 'company-1', route, subject, prompt: text, reason: 'github:pull_request_review_comment.created'
+  });
+  const description = async (issueId: string) => (await harness.ctx.issues.get(issueId, 'company-1'))!.description ?? '';
+
+  const first = await comment('Fixed in abc.');
+  assert.equal(first.folded, undefined);
+  // The agent runs one wake at a time, so this one waits behind another review.
+  runs.set(first.issueId, [{ status: 'queued', finishedAt: null }]);
+  const second = await comment('Also fixed in abc.');
+  const third = await comment('And this one.');
+  assert.deepEqual([second.issueId, second.folded, third.issueId, third.folded], [first.issueId, true, first.issueId, true]);
+  assert.equal(wakes.length, 1, 'one run handles the burst');
+  const folded = await description(first.issueId);
+  assert.ok(folded.startsWith('Fixed in abc.'));
+  assert.ok(folded.indexOf('Also fixed in abc.') < folded.indexOf('And this one.'));
+  assert.ok(folded.endsWith('set the issue to done without repeating it.'), 'the footer stays last');
+  assert.equal(folded.match(/This Paperclip issue tracks one GitHub wake/g)?.length, 1);
+
+  // Once the run has started, a new comment gets its own wake.
+  runs.set(first.issueId, [{ status: 'running', finishedAt: null }]);
+  const fourth = await comment('One more.');
+  assert.notEqual(fourth.issueId, first.issueId);
+  assert.equal(fourth.folded, undefined);
+  assert.equal(wakes.length, 2);
+  assert.ok(!(await description(first.issueId)).includes('One more.'));
+
+  // A run that starts while the comment is being added: the comment gets its own wake as well.
+  runs.set(fourth.issueId, [{ status: 'queued', finishedAt: null }]);
+  const getOrchestration = harness.ctx.issues.summaries.getOrchestration;
+  let reads = 0;
+  harness.ctx.issues.summaries.getOrchestration = async (input) => {
+    if (input.issueId === fourth.issueId && ++reads === 2) {
+      runs.set(fourth.issueId, [{ status: 'running', finishedAt: null }]);
+    }
+    return getOrchestration(input);
+  };
+  const fifth = await comment('Raced.');
+  assert.notEqual(fifth.issueId, fourth.issueId);
+  assert.equal(wakes.length, 3);
+  harness.ctx.issues.summaries.getOrchestration = getOrchestration;
+
+  // A burst is capped, so one run never carries an unbounded prompt.
+  runs.set(fifth.issueId, [{ status: 'queued', finishedAt: null }]);
+  for (let index = 1; index < wakeIssues.GITHUB_WAKE_MAX_FOLDED_EVENTS; index += 1) {
+    assert.equal((await comment(`Burst ${index}.`)).issueId, fifth.issueId);
+  }
+  assert.notEqual((await comment('Past the cap.')).issueId, fifth.issueId);
+});
+
 test('The wake sweep leaves a wake the agent blocked after a successful run', async () => {
   const { harness, wakes, runs, wake, sweep, status, minutes, start } = await createWakeIssueHarness();
   const { issueId } = await wake('aaaaaaa1', start);
