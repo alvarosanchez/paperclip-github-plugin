@@ -27,6 +27,7 @@ import {
   getGitHubWakeDedupeKey,
   GITHUB_WEBHOOK_ENDPOINT_KEY,
   isGitHubCiFinished,
+  explainGitHubRouteMismatch,
   matchGitHubEventRoutes,
   mentionsGitHubApp,
   normalizeGitHubEventRoutesLenient,
@@ -2118,15 +2119,25 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
         ? await canGitHubSenderWrite(ctx, company.companyId, subject.repository, subject.senderLogin)
         : undefined;
 
-      // A mention wakes an agent only when its author can write to the repository.
+      // A mention wakes an agent only when its author can write to the repository; so does any
+      // comment on a followUp route.
+      const mentioned = mentionsGitHubApp(subject.comment?.body ?? '', company.appSlug);
+      const isAppComment = subject.comment?.authorLogin?.toLowerCase() === (company.appSlug ? `${company.appSlug}[bot]`.toLowerCase() : undefined);
+      const followUpRoutes = routes.filter((route) => route.followUp && route.event === subject.event);
       const needsCommenterCheck = Boolean(subject.comment?.authorLogin)
-        && routes.some((route) => route.requireMention && route.event === subject.event)
-        && mentionsGitHubApp(subject.comment?.body ?? '', company.appSlug);
+        && !isAppComment
+        && ((mentioned && routes.some((route) => route.requireMention && route.event === subject.event))
+          || (followUpRoutes.length > 0 && !subject.comment?.authorIsBot));
       const commenterCanWrite = needsCommenterCheck
         ? await canGitHubSenderWrite(ctx, company.companyId, subject.repository, subject.comment?.authorLogin)
         : undefined;
+      // Only a followUp route that would match but for the App's earlier activity needs the lookup.
+      const appActedOnItem = commenterCanWrite && !mentioned
+        && followUpRoutes.some((route) => explainGitHubRouteMismatch(route, subject, { appSlug: company.appSlug, commenterCanWrite }) === 'no_app_activity')
+        ? await hasGitHubAppActedOnItem(ctx, company.companyId, subject, company.appSlug)
+        : undefined;
 
-      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug, senderCanWrite, commenterCanWrite })) {
+      for (const route of matchGitHubEventRoutes(routes, subject, { appSlug: company.appSlug, senderCanWrite, commenterCanWrite, appActedOnItem })) {
         const key = `${company.companyId}|${getGitHubWakeDedupeKey(route, subject, headers.deliveryId || input.requestId)}`;
         if (!await claimGitHubWebhookWake(ctx, key)) {
           continue;
@@ -2190,6 +2201,50 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   if (failures.length > 0) {
     // Failing the delivery shows it in the App's delivery log, where it can be redelivered.
     throw new Error(`GitHub event could not wake ${failures.length === 1 ? 'an agent' : `${failures.length} agents`}: ${failures.join('; ')}`);
+  }
+}
+
+/**
+ * Whether the App already commented on, or reviewed, an issue or pull request: what makes a
+ * maintainer's plain comment there a message to the agent. Reads at most 3 pages of each list; a
+ * failed lookup counts as no.
+ */
+async function hasGitHubAppActedOnItem(
+  ctx: PluginSetupContext,
+  companyId: string,
+  subject: GitHubEventSubject,
+  appSlug: string | undefined
+): Promise<boolean> {
+  if (!appSlug) {
+    return false;
+  }
+  const appLogin = `${appSlug}[bot]`.toLowerCase();
+  const byApp = (items: Array<{ user?: { login?: string } | null }>) => items.some((item) => item.user?.login?.toLowerCase() === appLogin);
+  try {
+    const repository = requireRepositoryReference(`https://github.com/${subject.repository}`);
+    const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_webhook', repositoryUrl: repository.url });
+    const target = { owner: repository.owner, repo: repository.repo, per_page: 100, headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION } };
+    for (let page = 1; page <= 3; page += 1) {
+      const { data } = await octokit.rest.issues.listComments({ ...target, issue_number: subject.number, page });
+      if (byApp(data)) return true;
+      if (data.length < 100) break;
+    }
+    if (subject.kind === 'pull_request') {
+      for (let page = 1; page <= 3; page += 1) {
+        const { data } = await octokit.rest.pulls.listReviews({ ...target, pull_number: subject.number, page });
+        if (byApp(data)) return true;
+        if (data.length < 100) break;
+      }
+    }
+    return false;
+  } catch (error) {
+    ctx.logger.warn('Whether the App worked on a GitHub item could not be read; the comment wakes nobody.', {
+      companyId,
+      repository: subject.repository,
+      number: subject.number,
+      error: getErrorMessage(error)
+    });
+    return false;
   }
 }
 
