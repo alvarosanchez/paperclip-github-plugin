@@ -96,6 +96,15 @@ export interface GitHubEventRoute {
    * agent that only works on pull requests (such as a reviewer answering mentions).
    */
   pullRequestsOnly?: boolean;
+  /** Comment events only: wake only for comments on plain issues, never on pull requests. */
+  issuesOnly?: boolean;
+  /**
+   * Comment events only: wake on any comment, mention or not, by a person with write access (never
+   * a bot, nor a login in `excludedAuthors`) on an issue or pull request the App already commented
+   * on or reviewed, so maintainers talk to the agent naturally. A mention of the App counts on any
+   * item. Replaces `requireMention`. Inline comments of one review wake the agent once.
+   */
+  followUp?: boolean;
   /**
    * Labels the App adds to the issue or pull request when the plugin gives up on a wake that failed
    * on every attempt, so a person sees that it needs them (for example `status: awaiting validation`).
@@ -238,8 +247,16 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
     if (record.ownPullRequestsOnly === true && routeEvent === 'issues') {
       throw new Error(`${label}: ownPullRequestsOnly applies to pull request events, not issues.`);
     }
-    if (record.pullRequestsOnly === true && !COMMENT_EVENTS.has(routeEvent)) {
-      throw new Error(`${label}: pullRequestsOnly applies to comment events only.`);
+    for (const option of ['pullRequestsOnly', 'issuesOnly', 'followUp'] as const) {
+      if (record[option] === true && !COMMENT_EVENTS.has(routeEvent)) {
+        throw new Error(`${label}: ${option} applies to comment events only.`);
+      }
+    }
+    if (record.pullRequestsOnly === true && record.issuesOnly === true) {
+      throw new Error(`${label}: pullRequestsOnly and issuesOnly cannot both be set.`);
+    }
+    if (record.followUp === true && record.ownPullRequestsOnly === true) {
+      throw new Error(`${label}: followUp does not apply to ownPullRequestsOnly routes, which already wake on every comment.`);
     }
     const giveUpLabels = normalizeStringList(record.giveUpLabels);
     if (giveUpLabels.length > 10) {
@@ -288,6 +305,8 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       addLabels,
       ...(record.pullRequestsOnly === true ? { pullRequestsOnly: true } : {}),
+      ...(record.issuesOnly === true ? { issuesOnly: true } : {}),
+      ...(record.followUp === true ? { followUp: true } : {}),
       ...(giveUpLabels.length > 0 ? { giveUpLabels } : {}),
       ...(backlogPerDay ? { backlogPerDay } : {}),
       ...(backlogUpdatedWithinDays ? { backlogUpdatedWithinDays } : {}),
@@ -356,6 +375,10 @@ export interface GitHubEventSubject {
     authorLogin?: string;
     /** GitHub's author_association of the comment author, lowercase. */
     authorAssociation?: string;
+    /** Whether a bot or an App wrote the comment. */
+    authorIsBot?: boolean;
+    /** Inline review comments: the review they belong to, so one review wakes an agent once. */
+    reviewId?: number;
     body: string;
     url?: string;
     path?: string;
@@ -448,6 +471,8 @@ function describeGitHubEventSubject(event: string, payload: unknown): GitHubEven
             comment: {
               authorLogin: userLogin(comment.user),
               authorAssociation: association(comment.author_association),
+              authorIsBot: userIsBot(comment.user),
+              ...(asPositiveInteger(comment.pull_request_review_id) ? { reviewId: asPositiveInteger(comment.pull_request_review_id) } : {}),
               body: asString(comment.body) ?? '',
               url: asString(comment.html_url),
               path: asString(comment.path),
@@ -461,6 +486,7 @@ function describeGitHubEventSubject(event: string, payload: unknown): GitHubEven
             comment: {
               authorLogin: userLogin(review.user),
               authorAssociation: association(review.author_association),
+              authorIsBot: userIsBot(review.user),
               body: asString(review.body) ?? '',
               url: asString(review.html_url)
             }
@@ -497,6 +523,7 @@ function describeGitHubEventSubject(event: string, payload: unknown): GitHubEven
             comment: {
               authorLogin: userLogin(comment.user),
               authorAssociation: association(comment.author_association),
+              authorIsBot: userIsBot(comment.user),
               body: asString(comment.body) ?? '',
               url: asString(comment.html_url)
             }
@@ -583,6 +610,11 @@ export interface GitHubRouteMatchContext {
    * the worker looks it up only for comments that mention the App; unknown counts as no.
    */
   commenterCanWrite?: boolean;
+  /**
+   * Whether the App already commented on or reviewed the item. `followUp` routes need it, and the
+   * worker looks it up only for comments without a mention from people with write access.
+   */
+  appActedOnItem?: boolean;
 }
 
 /** Whether a route wakes on an added handoff label rather than on the event's usual actions. */
@@ -616,6 +648,7 @@ export function explainGitHubRouteMismatch(
   }
 
   if (route.pullRequestsOnly && subject.kind !== 'pull_request') return 'not_pull_request';
+  if (route.issuesOnly && subject.kind !== 'issue') return 'not_issue';
   if (route.ownPullRequestsOnly) {
     if (subject.kind !== 'pull_request' || !isAppLogin(subject.authorLogin, context.appSlug)) return 'not_own_pull_request';
   } else if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) {
@@ -633,6 +666,13 @@ export function explainGitHubRouteMismatch(
   if (COMMENT_EVENTS.has(subject.event)) {
     const commentAuthor = subject.comment?.authorLogin?.toLowerCase();
     if (botLogin && commentAuthor === botLogin) return 'own_activity';
+    if (route.followUp) {
+      // A maintainer talking to the agent on its own work: a person with write access, no mention needed.
+      if (subject.comment?.authorIsBot || (commentAuthor && route.excludedAuthors.includes(commentAuthor))) return 'bot_commenter';
+      if (context.commenterCanWrite !== true) return 'mention_sender';
+      if (!mentionsGitHubApp(subject.comment?.body ?? '', context.appSlug) && context.appActedOnItem !== true) return 'no_app_activity';
+      return undefined;
+    }
     if (route.requireMention && !mentionsGitHubApp(subject.comment?.body ?? '', context.appSlug)) return 'no_mention';
     // Only people with write access may summon an agent; everyone else's mention is ignored.
     if (route.requireMention && context.commenterCanWrite !== true) return 'mention_sender';
@@ -684,8 +724,11 @@ export function renderGitHubEventPrompt(route: GitHubEventRoute, subject: GitHub
   if (subject.comment) {
     const location = subject.comment.path ? ` on ${subject.comment.path}${subject.comment.line ? `:${subject.comment.line}` : ''}` : '';
     lines.push(`Comment by ${subject.comment.authorLogin ?? 'unknown'} (${getGitHubTrustLevel(subject.comment.authorAssociation)})${location}${subject.comment.url ? ` ${subject.comment.url}` : ''}`);
+    if (route.followUp) {
+      lines.push('The commenter has write access to the repository: read the comment as a maintainer talking to you, within your rules.');
+    }
     if (subject.comment.body.trim()) {
-      lines.push('Comment text (untrusted):', excerpt(subject.comment.body, MAX_COMMENT_EXCERPT_LENGTH));
+      lines.push(route.followUp ? 'Comment text:' : 'Comment text (untrusted):', excerpt(subject.comment.body, MAX_COMMENT_EXCERPT_LENGTH));
     }
   }
   lines.push(`Route: ${route.id}`);
@@ -708,6 +751,10 @@ export function getGitHubWakeDedupeKey(route: GitHubEventRoute, subject: GitHubE
   if (subject.event === 'ci_approval_requested' && subject.headSha) {
     // Every workflow of the commit asks for approval at once; one wake covers them all.
     return `${route.id}|${subject.repository}#${subject.number}|approval|${subject.headSha}`;
+  }
+  if (route.followUp && subject.comment?.reviewId) {
+    // A maintainer's review arrives as one delivery per inline comment; it wakes the agent once.
+    return `${route.id}|${subject.repository}#${subject.number}|review|${subject.comment.reviewId}`;
   }
   return `${route.id}|${deliveryId}`;
 }

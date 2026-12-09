@@ -39,7 +39,8 @@ Saving one company's settings MUST NOT change another company's.
 - A handoff label added by anyone but the App MUST wake a route only when the sender has write access to the repository, or is `github-actions[bot]`; a failed permission lookup MUST count as no access.
 - Trust MUST come from GitHub's `author_association` in code: `owner`, `member` and `collaborator` are maintainers, anything else or nothing is external. `authorTrust` filters on the issue or pull request author.
 - A route with `ownPullRequestsOnly` MUST match only pull requests whose author is the App.
-- A comment route with `pullRequestsOnly` MUST NOT match comments on plain issues.
+- A comment route with `pullRequestsOnly` MUST NOT match comments on plain issues, and one with `issuesOnly` MUST NOT match comments on pull requests.
+- A `followUp` route MUST match a comment only when its author has write access (a failed lookup counts as no), is not a bot and is not in `excludedAuthors`, and the comment mentions the App or the App already commented on or reviewed the item; the inline comments of one review MUST wake it at most once.
 - The `wakes.backlog` job MUST wake a route with `backlogPerDay` at most that many times per UTC day, each open item at most once per route, only for items that pass the route's filters, and for `ci_completed` routes only when CI has finished on the head, sharing the webhook's per-commit dedupe key.
 - `requeue_for_agent` MUST refuse the caller's own routes, routes other than `issues` and `ci_completed`, closed items and items that do not match the route now, and MUST wake each route and item at most once (remembered in company state).
 - `retry_later` MUST only hand an issue back to `issues` routes with `backlogPerDay` of the calling agent, at most 3 times per route and issue, after which it MUST report that no retries are left.

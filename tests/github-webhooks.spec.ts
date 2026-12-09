@@ -389,3 +389,38 @@ test('backlogUpdatedWithinDays keeps stale items out of the backlog search', () 
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogUpdatedWithinDays: 90 }]), /needs backlogPerDay/);
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', backlogPerDay: 1, backlogUpdatedWithinDays: 0 }]), /from 1 to 3650/);
 });
+
+test('followUp comment routes wake on any comment from a writer on items the App worked on', () => {
+  const [route] = normalizeGitHubEventRoutes([{ id: 'talk', event: 'pull_request_review_comment', agentId: 'reviewer', followUp: true, excludedAuthors: ['micronaut-build'] }]);
+  const inline = (body: string, login = 'maintainer', type = 'User') => describeGitHubEvent('pull_request_review_comment', {
+    action: 'created',
+    repository: { full_name: 'micronaut-projects/micronaut-core' },
+    sender: { login },
+    pull_request: { number: 9, title: 'Fix', user: { login: 'contributor' }, labels: [], head: { sha: 'abc' }, base: { ref: '4.10.x' } },
+    comment: { body, user: { login, type }, pull_request_review_id: 77, path: 'A.java', line: 3 }
+  })!;
+  const writer = { appSlug: 'cliponaut', commenterCanWrite: true, appActedOnItem: true };
+  assert.equal(explainGitHubRouteMismatch(route!, inline('this is a false positive'), writer), undefined, 'no mention needed');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('this is a false positive'), { ...writer, appActedOnItem: false }), 'no_app_activity');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('@cliponaut have a look'), { ...writer, appActedOnItem: false }), undefined, 'a mention counts anywhere');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('please check'), { ...writer, commenterCanWrite: false }), 'mention_sender');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('ack', 'github-actions[bot]', 'Bot'), writer), 'bot_commenter');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('release notes', 'micronaut-build'), writer), 'bot_commenter');
+  assert.equal(explainGitHubRouteMismatch(route!, inline('hm', 'cliponaut[bot]', 'Bot'), writer), 'own_activity');
+  assert.equal(
+    getGitHubWakeDedupeKey(route!, inline('one'), 'd-1'),
+    getGitHubWakeDedupeKey(route!, inline('two'), 'd-2'),
+    'the inline comments of one review wake the agent once'
+  );
+  const prompt = renderGitHubEventPrompt(route!, inline('do X'));
+  assert.match(prompt, /write access to the repository: read the comment as a maintainer talking to you/);
+  assert.match(prompt, /Comment text:\ndo X/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', followUp: true }]), /comment events only/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a', issuesOnly: true, pullRequestsOnly: true }]), /cannot both/);
+  const [issuesRoute] = normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'qa', issuesOnly: true, followUp: true }]);
+  const onPullRequest = describeGitHubEvent('issue_comment', {
+    action: 'created', repository: { full_name: 'o/r' }, sender: { login: 'm' },
+    issue: { number: 1, user: { login: 'x' }, labels: [], pull_request: { url: 'u' } }, comment: { body: 'hi', user: { login: 'm' } }
+  })!;
+  assert.equal(explainGitHubRouteMismatch(issuesRoute!, onPullRequest, writer), 'not_issue');
+});
