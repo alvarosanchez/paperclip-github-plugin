@@ -3553,7 +3553,7 @@ test('mergePluginConfig sets and removes GitHub App credentials per company', ()
 });
 
 
-async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unknown>> = []) {
+async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unknown>> = [], extraConfig: Record<string, unknown> = {}) {
   const { generateKeyPairSync, createHmac } = await import('node:crypto');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -3570,7 +3570,8 @@ async function createGitHubWebhookHarness(extraRoutes: Array<Record<string, unkn
           { id: 'triage', event: 'issues', agentId: 'agent-triage' },
           ...extraRoutes
         ]
-      }
+      },
+      ...extraConfig
     }
   });
   harness.seed({
@@ -4789,6 +4790,81 @@ test('the backlog job wakes a ci_completed route only for pull requests whose CI
     assert.equal(invocations.length, 1);
     assert.equal(invocations[0].agentId, 'agent-reviewer');
     assert.match(invocations[0].prompt, /^GitHub event: ci_completed\.completed[\s\S]*Pull request: #12 /);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_repository_read_token mints a contents:read token for one listed repository only', async () => {
+  const { harness } = await createGitHubWebhookHarness([], {
+    githubReadTokenRepositoriesByCompanyId: { 'company-1': ['paperclipai/Private-Repo', 'paperclipai/*'] }
+  });
+  const originalFetch = globalThis.fetch;
+  const mints: unknown[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      mints.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+      return jsonResponse({ token: `ghs_scoped_${mints.length}`, expires_at: '2026-12-09T11:00:00Z' }, 201);
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+    assert.ok(!result.error, String(result.error));
+    assert.deepEqual(mints, [{ repositories: ['private-repo'], permissions: { contents: 'read' } }]);
+    assert.equal((result.data as { token: string }).token, 'ghs_scoped_1');
+    assert.equal((result.data as { expiresAt: string }).expiresAt, '2026-12-09T11:00:00.000Z');
+    assert.doesNotMatch(String(result.content), /ghs_/, 'the token stays out of the text');
+
+    const again = await harness.executeTool('get_repository_read_token', { repository: 'paperclipai/private-repo' }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+    assert.equal((again.data as { token: string }).token, 'ghs_scoped_2', 'each call mints its own token');
+
+    for (const repository of ['paperclipai/example-repo', 'other/private-repo']) {
+      const refused = await harness.executeTool('get_repository_read_token', { repository }, { companyId: 'company-1', projectId: '', agentId: 'agent-reviewer', runId: 'run-1' });
+      assert.match(String(refused.error), /not listed in githubReadTokenRepositoriesByCompanyId/);
+    }
+    assert.equal(mints.length, 2, 'unlisted repositories, wildcards included, get nothing');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('get_pull_request lists the App\'s own reviews, so an agent without local state knows what it reviewed', async () => {
+  const { harness } = await createGitHubWebhookHarness();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(getRequestUrl(input));
+    if (url.pathname === '/app/installations/186575759/access_tokens') {
+      return jsonResponse({ token: 'ghs_installation_token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/graphql') {
+      return graphqlResponse({ repository: { pullRequest: { number: 7, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: null, reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }, commits: { nodes: [] } } } });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7') {
+      return jsonResponse({
+        number: 7, title: 'Fix', body: '', html_url: 'https://github.com/paperclipai/example-repo/pull/7', state: 'open', draft: false, merged: false,
+        mergeable: true, mergeable_state: 'clean', node_id: 'PR_node', user: { login: 'octocat' }, labels: [],
+        head: { ref: 'fix', sha: 'b'.repeat(40), repo: { full_name: 'paperclipai/example-repo' } },
+        base: { ref: 'main', repo: { full_name: 'paperclipai/example-repo' } }
+      });
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls/7/reviews') {
+      return jsonResponse([
+        { state: 'CHANGES_REQUESTED', commit_id: 'a'.repeat(40), submitted_at: '2026-12-09T10:00:00Z', body: 'Security review: 1 blocking', user: { login: 'Cliponaut[bot]', type: 'Bot' } },
+        { state: 'APPROVED', commit_id: 'b'.repeat(40), user: { login: 'alice', type: 'User' } },
+        { state: 'APPROVED', commit_id: 'b'.repeat(40), submitted_at: '2026-12-09T11:00:00Z', body: 'x'.repeat(300), user: { login: 'cliponaut[bot]', type: 'Bot' } }
+      ]);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+  try {
+    const result = await harness.executeTool('get_pull_request', { repository: 'paperclipai/example-repo', pullRequestNumber: 7 }, { companyId: 'company-1', projectId: '' });
+    assert.ok(!result.error, result.error);
+    const { ownReviews } = (result.data as { pullRequest: { ownReviews: Array<{ state: string; commitId: string; bodyStart: string }> } }).pullRequest;
+    assert.deepEqual(ownReviews.map((review) => [review.state, review.commitId]), [['CHANGES_REQUESTED', 'a'.repeat(40)], ['APPROVED', 'b'.repeat(40)]]);
+    assert.equal(ownReviews[1].bodyStart.length, 200);
   } finally {
     globalThis.fetch = originalFetch;
   }

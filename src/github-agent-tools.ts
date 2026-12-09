@@ -306,7 +306,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'get_pull_request',
     displayName: 'Get Pull Request',
-    description: 'Read one pull request with branch metadata, whether it comes from a fork, labels, requested reviewers and teams, the people whose latest review approves it, and merge readiness.',
+    description: 'Read one pull request with branch metadata, whether it comes from a fork, labels, requested reviewers and teams, the people whose latest review approves it, the App\'s own reviews (state, commit, time and the start of the body, oldest first), and merge readiness.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,
@@ -914,6 +914,19 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
       properties: {
         repository: repositoryProperty,
         pullRequestNumber: pullRequestNumberProperty
+      }
+    }
+  },
+  {
+    name: 'get_repository_read_token',
+    displayName: 'Get Repository Read Token',
+    description: 'Mint a GitHub token that can only read the contents of one repository, valid for at most an hour, for a script that clones a private repository. Only repositories the plugin config lists in githubReadTokenRepositoriesByCompanyId are allowed. Call it from a script, never print the token, and never put it in a comment, memory or file.',
+    parametersSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['repository'],
+      properties: {
+        repository: repositoryProperty
       }
     }
   },

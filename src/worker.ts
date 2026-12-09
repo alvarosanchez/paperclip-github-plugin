@@ -90,6 +90,7 @@ import {
   retryGitHubBacklogItem
 } from './github-backlog.ts';
 import {
+  createGitHubInstallationToken,
   describeGitHubApp,
   GitHubInstallationTokenCache,
   normalizeGitHubAppId,
@@ -224,6 +225,11 @@ interface GitHubSyncConfig {
   sandboxRunnerUrls?: Record<string, string>;
   /** Secret holding the build sandbox runner's bearer token, per company. */
   sandboxRunnerTokenRefs?: GitHubTokenRefs;
+  /**
+   * Company id to the repositories (`owner/repo`) whose contents an agent may read through
+   * `get_repository_read_token`, for private repositories the anonymous clones cannot reach.
+   */
+  githubReadTokenRepositoriesByCompanyId?: Record<string, string[]>;
 }
 
 interface ResolvedGitHubTokenSource {
@@ -2348,6 +2354,61 @@ async function runGitHubBacklog(ctx: PluginSetupContext, now: Date = new Date())
 
 const githubAppInstallationTokenCache = new GitHubInstallationTokenCache((input, init) => fetch(input, init));
 
+function normalizeGitHubReadTokenRepositoriesByCompanyId(value: unknown): Record<string, string[]> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const entries = Object.entries(value)
+    .map(([companyId, repositories]) => {
+      const normalizedCompanyId = normalizeCompanyId(companyId);
+      const list = Array.isArray(repositories)
+        ? [...new Set(repositories
+          .map((entry) => typeof entry === 'string' ? entry.trim().toLowerCase() : '')
+          // Exact repositories only: a wildcard would hand out the contents of every private repository.
+          .filter((entry) => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)))]
+        : [];
+      return normalizedCompanyId && list.length > 0 ? [normalizedCompanyId, list] as const : null;
+    })
+    .filter((entry): entry is readonly [string, string[]] => entry !== null);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Mints a token that can only read the contents of one repository, for scripts that clone a
+ * private repository. It is never cached: each call gets its own token, valid for an hour at most.
+ */
+async function createGitHubRepositoryReadToken(
+  ctx: PluginSetupContext,
+  companyId: string | undefined,
+  repository: ParsedRepositoryReference
+): Promise<{ token: string; expiresAt: number }> {
+  const config = await getResolvedConfig(ctx, companyId);
+  const normalizedCompanyId = normalizeCompanyId(companyId);
+  const fullName = `${repository.owner}/${repository.repo}`.toLowerCase();
+  const allowed = normalizedCompanyId ? config.githubReadTokenRepositoriesByCompanyId?.[normalizedCompanyId] ?? [] : [];
+  if (!allowed.includes(fullName)) {
+    throw new Error(`${fullName} is not listed in githubReadTokenRepositoriesByCompanyId for this company, so no read token is issued for it.`);
+  }
+  const app = getConfiguredGitHubApp(config, companyId);
+  if (!app) {
+    throw new Error('Repository read tokens need GitHub App authentication for this company.');
+  }
+  const rawPrivateKey = await resolvePluginSecret(ctx, app.privateKeyRef, {
+    companyId: app.companyId,
+    configPath: getGitHubAppPrivateKeyRefConfigPath(app.companyId)
+  });
+  const privateKey = normalizeGitHubAppPrivateKey(rawPrivateKey);
+  if (!privateKey) {
+    throw new Error('The saved GitHub App private key is not a valid RSA private key. Save the App credentials again in the GitHub plugin settings.');
+  }
+  return createGitHubInstallationToken(
+    (input, init) => fetch(input, init),
+    { appId: app.appId, installationId: app.installationId, privateKey },
+    { repositories: [repository.repo], permissions: { contents: 'read' } }
+  );
+}
+
 async function resolveGitHubAppInstallationToken(
   ctx: PluginSetupContext,
   app: GitHubAppConfig & { privateKeyRef: string; companyId: string }
@@ -2495,6 +2556,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubScheduledWorkflowsByCompanyId = normalizeGitHubScheduledWorkflowsByCompanyId(record.githubScheduledWorkflowsByCompanyId);
   const githubCommentWorkflowsByCompanyId = normalizeGitHubCommentWorkflowsByCompanyId(record.githubCommentWorkflowsByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
+  const githubReadTokenRepositoriesByCompanyId = normalizeGitHubReadTokenRepositoriesByCompanyId(record.githubReadTokenRepositoriesByCompanyId);
   const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
     ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
       .map(([companyId, url]) => [normalizeCompanyId(companyId), normalizeSandboxRunnerUrl(url)] as const)
@@ -2503,6 +2565,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
 
   return {
     ...(sandboxRunnerTokenRefs ? { sandboxRunnerTokenRefs } : {}),
+    ...(githubReadTokenRepositoriesByCompanyId ? { githubReadTokenRepositoriesByCompanyId } : {}),
     ...(sandboxRunnerUrls && Object.keys(sandboxRunnerUrls).length > 0 ? { sandboxRunnerUrls } : {}),
     ...(githubAppsByCompanyId ? { githubAppsByCompanyId } : {}),
     ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
@@ -5366,6 +5429,19 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         }
       });
       const headRepository = response.data.head.repo?.full_name ?? undefined;
+      const appSlug = getConfiguredGitHubApp(await getResolvedConfig(ctx, runCtx.companyId), runCtx.companyId)?.slug;
+      const ownLogin = appSlug ? `${appSlug}[bot]`.toLowerCase() : undefined;
+      // The App's own reviews let an agent with no local state see what it already reviewed.
+      const ownReviews = ownLogin
+        ? reviews
+          .filter((review) => review.user?.login?.toLowerCase() === ownLogin)
+          .map((review) => ({
+            state: review.state,
+            commitId: review.commit_id ?? undefined,
+            submittedAt: review.submitted_at ?? undefined,
+            bodyStart: (review.body ?? '').slice(0, 200)
+          }))
+        : [];
 
       return buildToolSuccessResult(
         `Loaded pull request #${response.data.number} from ${formatRepositoryLabel(target.repository)}.`,
@@ -5389,6 +5465,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
             authorLogin: response.data.user?.login ?? undefined,
             labels: (response.data.labels ?? []).map((label) => label.name).filter(Boolean),
             approvedBy: listPeopleWhoApprove(reviews),
+            ownReviews,
             requestedReviewers: (response.data.requested_reviewers ?? []).map((reviewer) => reviewer?.login ?? '').filter(Boolean),
             requestedTeams: (response.data.requested_teams ?? []).map((team) => team?.slug ?? '').filter(Boolean),
             ciState: snapshot.ciState,
@@ -5683,6 +5760,28 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
           ? `Approved ${result.approvedRunIds.length} workflow run(s) for ${label} at ${result.headSha.slice(0, 7)}.`
           : `No workflow run of ${label} waits for approval at ${result.headSha.slice(0, 7)}.`;
       return buildToolSuccessResult(content, { repository: target.repository.url, ...result });
+    })
+  );
+
+  ctx.tools.register(
+    'get_repository_read_token',
+    getGitHubAgentToolDeclaration('get_repository_read_token'),
+    async (params, runCtx) => executeGitHubTool(async () => {
+      const input = getToolInputRecord(params);
+      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      const { token, expiresAt } = await createGitHubRepositoryReadToken(ctx, runCtx.companyId, repository);
+      const expires = new Date(expiresAt).toISOString();
+      ctx.logger.info('Issued a repository read token.', {
+        companyId: runCtx.companyId,
+        agentId: runCtx.agentId,
+        repository: formatRepositoryLabel(repository),
+        expiresAt: expires
+      });
+      // The token stays out of the text: a script reads it from data and keeps it out of the model's view.
+      return buildToolSuccessResult(
+        `Issued a read-only token for ${formatRepositoryLabel(repository)}, valid until ${expires}.`,
+        { repository: formatRepositoryLabel(repository), token, expiresAt: expires }
+      );
     })
   );
 
