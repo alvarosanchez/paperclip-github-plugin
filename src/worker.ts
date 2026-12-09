@@ -63,6 +63,14 @@ import {
 } from './github-review-automation.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
+  GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY,
+  isGitHubScheduledWorkflowDue,
+  normalizeGitHubScheduledWorkflows,
+  runGitHubScheduledWorkflow,
+  type GitHubScheduledWorkflowConfig,
+  type GitHubScheduledWorkflowOctokit
+} from './github-scheduled-workflows.ts';
+import {
   GITHUB_BACKLOG_ACTION,
   GITHUB_BACKLOG_MAX_RETRIES,
   GITHUB_BACKLOG_JOB_KEY,
@@ -196,6 +204,8 @@ interface GitHubSyncConfig {
   githubIssueFieldsByCompanyId?: GitHubIssueFieldSyncByCompanyId;
   /** Company id to the review automation that runs the template's risk-tier script on events. */
   githubReviewAutomationByCompanyId?: Record<string, GitHubReviewAutomationConfig>;
+  /** Company id to the workflows the plugin dispatches once a day where the default branch moved. */
+  githubScheduledWorkflowsByCompanyId?: Record<string, GitHubScheduledWorkflowConfig[]>;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   githubToken?: string;
@@ -1764,6 +1774,72 @@ const GITHUB_REVIEW_AUTOMATION_EVENTS = new Set(['pull_request', 'pull_request_r
 const GITHUB_REVIEW_STATE_KEY_PREFIX = 'paperclip-github-plugin-review-state:';
 const githubReviewQueue = new GitHubReviewQueue();
 
+/** A config with a bad entry keeps the other companies' scheduled workflows. */
+function normalizeGitHubScheduledWorkflowsByCompanyId(value: unknown): Record<string, GitHubScheduledWorkflowConfig[]> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+  const entries: Array<[string, GitHubScheduledWorkflowConfig[]]> = [];
+  for (const [rawCompanyId, entry] of Object.entries(value)) {
+    const companyId = normalizeCompanyId(rawCompanyId);
+    if (!companyId) {
+      continue;
+    }
+    try {
+      const workflows = normalizeGitHubScheduledWorkflows(entry, `githubScheduledWorkflowsByCompanyId.${companyId}`);
+      if (workflows.length > 0) {
+        entries.push([companyId, workflows]);
+      }
+    } catch (error) {
+      pluginRuntimeContext?.logger.warn('The scheduled workflows config is invalid and is ignored.', {
+        companyId,
+        error: getErrorMessage(error)
+      });
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+const GITHUB_SCHEDULED_WORKFLOWS_STATE_KEY = 'paperclip-github-plugin-scheduled-workflows';
+
+/** Hourly: runs each scheduled workflow once a UTC day, at or after its hour. */
+async function runGitHubScheduledWorkflows(ctx: PluginSetupContext, now: Date = new Date()): Promise<void> {
+  const day = now.toISOString().slice(0, 10);
+  for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
+    const config = await getResolvedConfig(ctx, companyId);
+    const workflows = config.githubScheduledWorkflowsByCompanyId?.[companyId] ?? [];
+    if (workflows.length === 0) {
+      continue;
+    }
+    const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_SCHEDULED_WORKFLOWS_STATE_KEY };
+    const stored = await ctx.state.get(scope);
+    const lastDays: Record<string, string> = isPlainRecord(stored)
+      ? Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+      : {};
+    const due = workflows.filter((workflow) => isGitHubScheduledWorkflowDue(workflow, lastDays[workflow.id], now));
+    if (due.length === 0) {
+      continue;
+    }
+    let octokit: Octokit;
+    try {
+      octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_scheduled_workflows' });
+    } catch (error) {
+      ctx.logger.warn('Scheduled workflows could not get GitHub access.', { companyId, error: getErrorMessage(error) });
+      continue;
+    }
+    for (const workflow of due) {
+      // Remembered first, so a failure is not retried every hour; tomorrow runs again.
+      lastDays[workflow.id] = day;
+      await ctx.state.set(scope, lastDays);
+      try {
+        await runGitHubScheduledWorkflow(workflow, octokit as unknown as GitHubScheduledWorkflowOctokit, ctx.logger);
+      } catch (error) {
+        ctx.logger.warn('A scheduled workflow run failed.', { companyId, id: workflow.id, error: getErrorMessage(error) });
+      }
+    }
+  }
+}
+
 /** A config with a bad entry keeps the other companies' automation. */
 function normalizeGitHubReviewAutomationByCompanyId(value: unknown): Record<string, GitHubReviewAutomationConfig> | undefined {
   if (!isPlainRecord(value)) {
@@ -2349,6 +2425,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubEventRoutesByCompanyId = normalizeGitHubEventRoutesByCompanyId(record.githubEventRoutesByCompanyId);
   const githubIssueFieldsByCompanyId = normalizeGitHubIssueFieldSyncByCompanyId(record.githubIssueFieldsByCompanyId);
   const githubReviewAutomationByCompanyId = normalizeGitHubReviewAutomationByCompanyId(record.githubReviewAutomationByCompanyId);
+  const githubScheduledWorkflowsByCompanyId = normalizeGitHubScheduledWorkflowsByCompanyId(record.githubScheduledWorkflowsByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
   const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
     ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
@@ -2365,6 +2442,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubEventRoutesByCompanyId ? { githubEventRoutesByCompanyId } : {}),
     ...(githubIssueFieldsByCompanyId ? { githubIssueFieldsByCompanyId } : {}),
     ...(githubReviewAutomationByCompanyId ? { githubReviewAutomationByCompanyId } : {}),
+    ...(githubScheduledWorkflowsByCompanyId ? { githubScheduledWorkflowsByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(githubToken ? { githubToken } : {}),
@@ -6650,6 +6728,7 @@ const plugin = definePlugin({
     registerGitHubAgentTools(ctx);
     ctx.jobs.register(GITHUB_WAKE_RECONCILE_JOB_KEY, () => reconcileGitHubWakes(ctx));
     ctx.jobs.register(GITHUB_BACKLOG_JOB_KEY, () => runGitHubBacklog(ctx));
+    ctx.jobs.register(GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, () => runGitHubScheduledWorkflows(ctx));
   },
   async onShutdown() {
     pluginRuntimeContext = null;

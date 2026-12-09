@@ -148,6 +148,18 @@ The App needs *Issues* read and write and the *Issues* and *Pull requests* event
 
 The worker needs `python3` 3.11 or later. The App needs *Checks* read and write, *Pull requests* and *Issues* read and write, *Contents* read and write (to merge and delete sync branches), *Commit statuses* read, and the *Pull request*, *Pull request review*, *Issues*, *Check suite*, *Check run* and *Status* events.
 
+### Scheduled workflows
+
+`githubScheduledWorkflowsByCompanyId` replaces a nightly cron in every repository, which takes a runner whether or not anything changed. Once a UTC day, at or after `hourUtc`, the `workflows.scheduled` job dispatches `workflow` on the default branch of each repository of the installation that matches `repositories` (not archived, and not private unless `skipPrivateRepositories` is false), unless the workflow's newest run there is for the branch's current head and succeeded or is still running. Repositories without the workflow are skipped. Shadow mode, the default, only logs. The workflow needs a `workflow_dispatch` trigger, and the App needs Actions write.
+
+```json
+{
+  "<company id>": [
+    { "id": "snapshots", "workflow": "publish-snapshot.yml", "repositories": ["micronaut-projects/*"], "hourUtc": 23, "mode": "enforce" }
+  ]
+}
+```
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.
