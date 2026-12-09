@@ -254,12 +254,23 @@ export interface GitHubWakeReconcileSummary {
  *   again, and blocks the issue after {@link GITHUB_WAKE_MAX_ATTEMPTS} wakes.
  *
  * An issue the sweep blocked is left alone until a person moves it back to `todo`, which starts a
- * fresh round of wakes.
+ * fresh round of wakes. When it blocks one, `onGiveUp` tells people on GitHub; its failure is logged.
  */
+export type GitHubWakeGiveUp = (wake: { issueId: string; originId: string; attempts: number }) => Promise<void>;
+
+/** Splits a wake issue's origin id (`<route id>|<owner/repo>#<number>`) into its parts. */
+export function parseGitHubWakeIssueOriginId(
+  originId: string | null | undefined
+): { routeId: string; repository: string; number: number } | undefined {
+  const match = /^(.+)\|([^|#\s]+\/[^|#\s]+)#(\d+)$/.exec(originId ?? '');
+  return match ? { routeId: match[1]!, repository: match[2]!, number: Number(match[3]) } : undefined;
+}
+
 export async function reconcileGitHubWakeIssues(
   ctx: WakeIssueContext,
   companyId: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  onGiveUp?: GitHubWakeGiveUp
 ): Promise<GitHubWakeReconcileSummary> {
   const summary: GitHubWakeReconcileSummary = { open: 0, closed: 0, rewoken: 0, blocked: 0, failed: 0 };
 
@@ -267,7 +278,7 @@ export async function reconcileGitHubWakeIssues(
     for (const issue of await listWakeIssues(ctx, { companyId, status })) {
       summary.open += 1;
       try {
-        await reconcileWakeIssue(ctx, companyId, issue, now, summary);
+        await reconcileWakeIssue(ctx, companyId, issue, now, summary, onGiveUp);
       } catch (error) {
         summary.failed += 1;
         ctx.logger.warn('A GitHub wake issue could not be reconciled.', {
@@ -287,7 +298,8 @@ async function reconcileWakeIssue(
   companyId: string,
   issue: WakeIssue,
   now: Date,
-  summary: GitHubWakeReconcileSummary
+  summary: GitHubWakeReconcileSummary,
+  onGiveUp?: GitHubWakeGiveUp
 ): Promise<void> {
   const state = await readWakeState(ctx, issue.id);
   if (state?.blocked && issue.status === 'blocked') {
@@ -342,6 +354,19 @@ async function reconcileWakeIssue(
       attempts,
       lastRunStatus: runs.last?.status ?? null
     });
+    // Tell people on GitHub, once per blocked round, so the item does not wait on nobody.
+    if (onGiveUp && issue.originId) {
+      try {
+        await onGiveUp({ issueId: issue.id, originId: issue.originId, attempts });
+      } catch (error) {
+        ctx.logger.warn('A GitHub wake was given up but GitHub could not be told.', {
+          companyId,
+          issueId: issue.id,
+          originId: issue.originId,
+          error: errorMessage(error)
+        });
+      }
+    }
     return;
   }
 

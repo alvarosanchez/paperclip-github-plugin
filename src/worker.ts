@@ -61,7 +61,7 @@ import {
   type GitHubReviewJob,
   type GitHubReviewOctokit
 } from './github-review-automation.ts';
-import { GITHUB_WAKE_RECONCILE_JOB_KEY, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
+import { GITHUB_WAKE_RECONCILE_JOB_KEY, parseGitHubWakeIssueOriginId, reconcileGitHubWakeIssues, wakeGitHubAgentThroughIssue } from './github-wake-issues.ts';
 import {
   GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY,
   isGitHubScheduledWorkflowDue,
@@ -2193,10 +2193,78 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   }
 }
 
+/** The body a review starts with when the AI reviewer gives up on a commit; the review policy reads it. */
+const GITHUB_UNFINISHED_REVIEW = 'AI review could not finish';
+
+/**
+ * Tells people on GitHub that the plugin gave up on a wake that failed on every attempt, so the item
+ * does not wait on nobody: it removes the route's `addLabels` (the agent is no longer on it), adds its
+ * `giveUpLabels`, and comments once. On a pull request a review route (`ci_completed`, not the App's
+ * own pull requests) posts a comment-only review on the head that starts with "AI review could not
+ * finish", which the review policy reads as an unavailable AI pass, so maintainers decide.
+ */
+async function giveUpGitHubWake(
+  ctx: PluginSetupContext,
+  companyId: string,
+  wake: { issueId: string; originId: string; attempts: number }
+): Promise<void> {
+  const origin = parseGitHubWakeIssueOriginId(wake.originId);
+  if (!origin) {
+    return;
+  }
+  const config = await getResolvedConfig(ctx, companyId);
+  const route = (config.githubEventRoutesByCompanyId?.[companyId] ?? []).find((entry) => entry.id === origin.routeId);
+  if (!route) {
+    return;
+  }
+  const appSlug = config.githubAppsByCompanyId?.[companyId]?.slug;
+  const repository = requireRepositoryReference(`https://github.com/${origin.repository}`);
+  const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_wake_give_up', repositoryUrl: repository.url });
+  const target = { owner: repository.owner, repo: repository.repo, headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION } };
+  const { data: item } = await octokit.rest.issues.get({ ...target, issue_number: origin.number });
+  if (item.state !== 'open') {
+    return;
+  }
+  const present = new Set((item.labels ?? []).map((label) => (typeof label === 'string' ? label : label.name ?? '').toLowerCase()));
+  for (const label of route.addLabels) {
+    if (!present.has(label.toLowerCase())) {
+      continue;
+    }
+    try {
+      await octokit.rest.issues.removeLabel({ ...target, issue_number: origin.number, name: label });
+    } catch (error) {
+      ctx.logger.warn('A given-up wake\'s label could not be removed.', { companyId, route: route.id, item: `${origin.repository}#${origin.number}`, label, error: getErrorMessage(error) });
+    }
+  }
+  const giveUpLabels = (route.giveUpLabels ?? []).filter((label) => !present.has(label.toLowerCase()));
+  if (giveUpLabels.length > 0) {
+    await octokit.rest.issues.addLabels({ ...target, issue_number: origin.number, labels: giveUpLabels });
+  }
+
+  const retry = appSlug ? ` Mention @${appSlug} to try again.` : '';
+  if (item.pull_request && route.event === 'ci_completed' && !route.ownPullRequestsOnly) {
+    const { data: pullRequest } = await octokit.rest.pulls.get({ ...target, pull_number: origin.number });
+    await octokit.rest.pulls.createReview({
+      ...target,
+      pull_number: origin.number,
+      commit_id: pullRequest.head.sha,
+      event: 'COMMENT',
+      body: `${GITHUB_UNFINISHED_REVIEW}: the review run failed on every attempt (${wake.attempts}), so a maintainer decides.${retry}`
+    });
+  } else {
+    await octokit.rest.issues.createComment({
+      ...target,
+      issue_number: origin.number,
+      body: `The agent working on this (${route.id}) failed on every attempt (${wake.attempts}), so a maintainer needs to take it from here.`
+    });
+  }
+  ctx.logger.info('A given-up GitHub wake was handed to people on GitHub.', { companyId, route: route.id, item: `${origin.repository}#${origin.number}`, issueId: wake.issueId });
+}
+
 async function reconcileGitHubWakes(ctx: PluginSetupContext): Promise<void> {
   for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
     try {
-      const summary = await reconcileGitHubWakeIssues(ctx, companyId);
+      const summary = await reconcileGitHubWakeIssues(ctx, companyId, new Date(), (wake) => giveUpGitHubWake(ctx, companyId, wake));
       if (summary.rewoken > 0 || summary.blocked > 0 || summary.failed > 0) {
         ctx.logger.info('GitHub wake issues reconciled.', { companyId, ...summary });
       }
@@ -4982,7 +5050,17 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
     getGitHubAgentToolDeclaration('search_repository_items'),
     async (params, runCtx) => executeGitHubTool(async () => {
       const input = getToolInputRecord(params);
-      const repository = await resolveGitHubToolRepository(ctx, runCtx, input);
+      // `organization` searches every public repository of one organization at once (the Steward's
+      // weekly lists), instead of one repository at a time.
+      const organization = normalizeOptionalToolString(input.organization);
+      if (organization && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(organization)) {
+        throw new Error('organization must be a GitHub organization login, such as micronaut-projects.');
+      }
+      if (organization && normalizeOptionalToolString(input.repository)) {
+        throw new Error('Pass repository or organization, not both.');
+      }
+      const repository = organization ? undefined : await resolveGitHubToolRepository(ctx, runCtx, input);
+      const scopeLabel = repository ? formatRepositoryLabel(repository) : `the public repositories of ${organization}`;
       const octokit = await createAgentToolOctokit(runCtx, 'search_repository_items', repository);
       const rawQuery = normalizeOptionalToolString(input.query);
       if (!rawQuery) {
@@ -5002,7 +5080,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       const labels = normalizeToolStringArray(input.labels);
       const limit = normalizeToolPositiveInteger(input.limit) ?? 10;
       const searchTerms = [
-        `repo:${formatRepositoryLabel(repository)}`,
+        repository ? `repo:${formatRepositoryLabel(repository)}` : `org:${organization} is:public`,
         query.trim(),
         type === 'issue' ? 'is:issue' : type === 'pull_request' ? 'is:pr' : '',
         state === 'open' ? 'is:open' : state === 'closed' ? 'is:closed' : '',
@@ -5018,6 +5096,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
         }
       });
       const items = response.data.items.map((item) => ({
+        repository: item.repository_url.replace(/^.*\/repos\//, ''),
         number: item.number,
         title: item.title,
         kind: item.pull_request ? 'pull_request' as const : 'issue' as const,
@@ -5041,9 +5120,9 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
       }));
 
       return buildToolSuccessResult(
-        `Found ${items.length} matching GitHub ${items.length === 1 ? 'item' : 'items'} in ${formatRepositoryLabel(repository)}.`,
+        `Found ${items.length} matching GitHub ${items.length === 1 ? 'item' : 'items'} in ${scopeLabel}.`,
         {
-          repository: repository.url,
+          ...(repository ? { repository: repository.url } : { organization }),
           query,
           type,
           state,

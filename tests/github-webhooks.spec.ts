@@ -158,6 +158,26 @@ test('comment routes wake only on a mention of the App by someone else with writ
   assert.equal(matchGitHubEventRoutes(everyComment, comment('no mention'), { appSlug: 'cliponaut' }).length, 1);
 });
 
+test('pullRequestsOnly comment routes ignore comments on plain issues', () => {
+  const [route] = normalizeGitHubEventRoutes([{ id: 'ask', event: 'issue_comment', agentId: 'reviewer', pullRequestsOnly: true }]);
+  assert.equal(route!.pullRequestsOnly, true);
+  const comment = (pullRequest: boolean) => describeGitHubEvent('issue_comment', {
+    action: 'created',
+    repository: { full_name: 'micronaut-projects/micronaut-core' },
+    sender: { login: 'maintainer' },
+    issue: { number: 5, title: 'Bug', user: { login: 'reporter' }, labels: [], ...(pullRequest ? { pull_request: { url: 'x' } } : {}) },
+    comment: { body: '@cliponaut please review', user: { login: 'maintainer' } }
+  })!;
+  const writer = { appSlug: 'cliponaut', commenterCanWrite: true };
+  assert.equal(explainGitHubRouteMismatch(route!, comment(true), writer), undefined);
+  assert.equal(explainGitHubRouteMismatch(route!, comment(false), writer), 'not_pull_request');
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', pullRequestsOnly: true }]), /comment events only/);
+  const [plain] = normalizeGitHubEventRoutes([{ event: 'issue_comment', agentId: 'a' }]);
+  assert.equal('pullRequestsOnly' in plain!, false, 'the option is left out when unset');
+  const [givingUp] = normalizeGitHubEventRoutes([{ event: 'issues', agentId: 'a', giveUpLabels: ['status: awaiting validation'] }]);
+  assert.deepEqual(givingUp!.giveUpLabels, ['status: awaiting validation']);
+});
+
 test('renderGitHubEventPrompt names the event and marks GitHub text as untrusted', () => {
   const [route] = normalizeGitHubEventRoutes([{ id: 'review', event: 'pull_request', agentId: 'a', instructions: 'Run the AI review.' }]);
   const prompt = renderGitHubEventPrompt(route, describeGitHubEvent('pull_request', pullRequestPayload())!);

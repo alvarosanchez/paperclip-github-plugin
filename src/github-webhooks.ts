@@ -92,6 +92,16 @@ export interface GitHubEventRoute {
    */
   ownPullRequestsOnly: boolean;
   /**
+   * Comment events only: wake only for comments on pull requests, never on plain issues, for an
+   * agent that only works on pull requests (such as a reviewer answering mentions).
+   */
+  pullRequestsOnly?: boolean;
+  /**
+   * Labels the App adds to the issue or pull request when the plugin gives up on a wake that failed
+   * on every attempt, so a person sees that it needs them (for example `status: awaiting validation`).
+   */
+  giveUpLabels?: string[];
+  /**
    * `issues` and `ci_completed` routes: each UTC day, wake for at most this many open items that
    * already match the route but arrived before it existed (the backlog), newest first, each once.
    */
@@ -228,6 +238,13 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
     if (record.ownPullRequestsOnly === true && routeEvent === 'issues') {
       throw new Error(`${label}: ownPullRequestsOnly applies to pull request events, not issues.`);
     }
+    if (record.pullRequestsOnly === true && !COMMENT_EVENTS.has(routeEvent)) {
+      throw new Error(`${label}: pullRequestsOnly applies to comment events only.`);
+    }
+    const giveUpLabels = normalizeStringList(record.giveUpLabels);
+    if (giveUpLabels.length > 10) {
+      throw new Error(`${label}: giveUpLabels takes at most 10 labels.`);
+    }
     if (handoffLabels.length > 0 && !LABEL_EVENTS.has(routeEvent)) {
       throw new Error(`${label}: handoffLabels only apply to issues and pull_request routes.`);
     }
@@ -270,6 +287,8 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       handoffLabels,
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       addLabels,
+      ...(record.pullRequestsOnly === true ? { pullRequestsOnly: true } : {}),
+      ...(giveUpLabels.length > 0 ? { giveUpLabels } : {}),
       ...(backlogPerDay ? { backlogPerDay } : {}),
       ...(backlogUpdatedWithinDays ? { backlogUpdatedWithinDays } : {}),
       ...(maxWakesPerExternalAuthorPerDay ? { maxWakesPerExternalAuthorPerDay } : {}),
@@ -596,6 +615,7 @@ export function explainGitHubRouteMismatch(
     return 'own_activity';
   }
 
+  if (route.pullRequestsOnly && subject.kind !== 'pull_request') return 'not_pull_request';
   if (route.ownPullRequestsOnly) {
     if (subject.kind !== 'pull_request' || !isAppLogin(subject.authorLogin, context.appSlug)) return 'not_own_pull_request';
   } else if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) {
