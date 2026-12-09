@@ -851,6 +851,15 @@ export function readGitHubChecksVerdict(
         ...runs.map((run) => run.status !== 'completed' ? 'pending' : PASSING_CONCLUSIONS.has(String(run.conclusion)) ? 'passed' : 'failed'),
         ...contextStatuses.map((status) => status.state === 'success' ? 'passed' : status.state === 'pending' ? 'pending' : 'failed')
       ];
+      // GitHub refuses the merge while another app's newest run of the same name failed, even when
+      // the rule pins the passing app, so such a run blocks too.
+      const shadowed = check.integrationId !== undefined && [...latest.values()].some((run) => run.name === check.context
+        && !(isRecord(run.app) && Number(run.app.id) === check.integrationId)
+        && run.status === 'completed' && !PASSING_CONCLUSIONS.has(String(run.conclusion)));
+      if (shadowed) {
+        failed.push(`${check.context} (a failed run of another app)`);
+        continue;
+      }
       if (results.includes('passed')) {
         continue;
       }
