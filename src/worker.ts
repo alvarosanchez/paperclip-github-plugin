@@ -71,6 +71,14 @@ import {
   type GitHubScheduledWorkflowOctokit
 } from './github-scheduled-workflows.ts';
 import {
+  isGitHubCommentCommandCandidate,
+  normalizeGitHubCommentWorkflows,
+  readGitHubCommentCommand,
+  runGitHubCommentCommand,
+  type GitHubCommentWorkflowConfig,
+  type GitHubCommentWorkflowOctokit
+} from './github-comment-workflows.ts';
+import {
   GITHUB_BACKLOG_ACTION,
   GITHUB_BACKLOG_MAX_RETRIES,
   GITHUB_BACKLOG_JOB_KEY,
@@ -206,6 +214,8 @@ interface GitHubSyncConfig {
   githubReviewAutomationByCompanyId?: Record<string, GitHubReviewAutomationConfig>;
   /** Company id to the workflows the plugin dispatches once a day where the default branch moved. */
   githubScheduledWorkflowsByCompanyId?: Record<string, GitHubScheduledWorkflowConfig[]>;
+  /** Company id to the pull request comment commands that dispatch a workflow, such as /sonar. */
+  githubCommentWorkflowsByCompanyId?: Record<string, GitHubCommentWorkflowConfig[]>;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   githubToken?: string;
@@ -1535,6 +1545,7 @@ interface GitHubWebhookCompany {
   routes: GitHubEventRoute[];
   issueFields?: GitHubIssueFieldSync;
   reviewAutomation?: GitHubReviewAutomationConfig;
+  commentWorkflows?: GitHubCommentWorkflowConfig[];
 }
 
 /**
@@ -1595,6 +1606,9 @@ async function resolveVerifiedGitHubWebhookCompanies(
         ...(config.githubIssueFieldsByCompanyId?.[companyId] ? { issueFields: config.githubIssueFieldsByCompanyId[companyId] } : {}),
         ...(config.githubReviewAutomationByCompanyId?.[companyId]
           ? { reviewAutomation: config.githubReviewAutomationByCompanyId[companyId] }
+          : {}),
+        ...(config.githubCommentWorkflowsByCompanyId?.[companyId]
+          ? { commentWorkflows: config.githubCommentWorkflowsByCompanyId[companyId] }
           : {})
       });
     }
@@ -1840,6 +1854,55 @@ async function runGitHubScheduledWorkflows(ctx: PluginSetupContext, now: Date = 
   }
 }
 
+/** A config with a bad entry keeps the other companies' comment commands. */
+function normalizeGitHubCommentWorkflowsByCompanyId(value: unknown): Record<string, GitHubCommentWorkflowConfig[]> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+  const entries: Array<[string, GitHubCommentWorkflowConfig[]]> = [];
+  for (const [rawCompanyId, entry] of Object.entries(value)) {
+    const companyId = normalizeCompanyId(rawCompanyId);
+    if (!companyId) {
+      continue;
+    }
+    try {
+      const workflows = normalizeGitHubCommentWorkflows(entry, `githubCommentWorkflowsByCompanyId.${companyId}`);
+      if (workflows.length > 0) {
+        entries.push([companyId, workflows]);
+      }
+    } catch (error) {
+      pluginRuntimeContext?.logger.warn('The comment workflows config is invalid and is ignored.', {
+        companyId,
+        error: getErrorMessage(error)
+      });
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Runs a pull request comment command, such as /sonar, that one of the company's comment workflows names. */
+async function handleGitHubCommentCommand(
+  ctx: PluginSetupContext,
+  company: GitHubWebhookCompany,
+  event: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const command = readGitHubCommentCommand(company.commentWorkflows ?? [], event, payload);
+  if (!command) {
+    return;
+  }
+  try {
+    const commenterCanWrite = await canGitHubSenderWrite(ctx, company.companyId, command.repository, command.commenter);
+    const octokit = await createGitHubToolOctokit(ctx, company.companyId, {
+      toolName: 'github_comment_command',
+      repositoryUrl: `https://github.com/${command.repository}`
+    });
+    await runGitHubCommentCommand(command, commenterCanWrite, octokit as unknown as GitHubCommentWorkflowOctokit, ctx.logger);
+  } catch (error) {
+    ctx.logger.warn('A comment command failed.', { companyId: company.companyId, repository: command.repository, error: getErrorMessage(error) });
+  }
+}
+
 /** A config with a bad entry keeps the other companies' automation. */
 function normalizeGitHubReviewAutomationByCompanyId(value: unknown): Record<string, GitHubReviewAutomationConfig> | undefined {
   if (!isPlainRecord(value)) {
@@ -1982,7 +2045,8 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   // is used.
   const ci = describeGitHubCiCompletion(headers.event, payload);
   const directSubject = ci ? undefined : describeGitHubEvent(headers.event, payload);
-  if (!ci && !directSubject && headers.event !== 'ping' && !GITHUB_REVIEW_AUTOMATION_EVENTS.has(headers.event)) {
+  if (!ci && !directSubject && headers.event !== 'ping' && !GITHUB_REVIEW_AUTOMATION_EVENTS.has(headers.event)
+    && !isGitHubCommentCommandCandidate(headers.event, payload)) {
     return;
   }
 
@@ -2007,6 +2071,9 @@ async function handleGitHubWebhook(ctx: PluginSetupContext, input: PluginWebhook
   for (const company of companies) {
     if (company.reviewAutomation) {
       await scheduleGitHubReviewAutomation(ctx, company, headers.event, payload);
+    }
+    if (company.commentWorkflows) {
+      await handleGitHubCommentCommand(ctx, company, headers.event, payload);
     }
     if (company.issueFields && !ci) {
       await syncGitHubIssueFields(ctx, company.companyId, company.issueFields, headers.event, payload);
@@ -2426,6 +2493,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubIssueFieldsByCompanyId = normalizeGitHubIssueFieldSyncByCompanyId(record.githubIssueFieldsByCompanyId);
   const githubReviewAutomationByCompanyId = normalizeGitHubReviewAutomationByCompanyId(record.githubReviewAutomationByCompanyId);
   const githubScheduledWorkflowsByCompanyId = normalizeGitHubScheduledWorkflowsByCompanyId(record.githubScheduledWorkflowsByCompanyId);
+  const githubCommentWorkflowsByCompanyId = normalizeGitHubCommentWorkflowsByCompanyId(record.githubCommentWorkflowsByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
   const sandboxRunnerUrls = isPlainRecord(record.sandboxRunnerUrls)
     ? Object.fromEntries(Object.entries(record.sandboxRunnerUrls)
@@ -2443,6 +2511,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubIssueFieldsByCompanyId ? { githubIssueFieldsByCompanyId } : {}),
     ...(githubReviewAutomationByCompanyId ? { githubReviewAutomationByCompanyId } : {}),
     ...(githubScheduledWorkflowsByCompanyId ? { githubScheduledWorkflowsByCompanyId } : {}),
+    ...(githubCommentWorkflowsByCompanyId ? { githubCommentWorkflowsByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(githubToken ? { githubToken } : {}),

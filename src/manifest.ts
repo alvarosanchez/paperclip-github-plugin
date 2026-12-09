@@ -130,6 +130,24 @@ export const manifest: PaperclipPluginManifestV1 = {
           }
         }
       },
+      githubCommentWorkflowsByCompanyId: {
+        type: 'object',
+        title: 'Comment Workflows',
+        description: 'Company id to the pull request comment commands, such as /sonar, that dispatch a workflow on the default branch when someone with write access posts them.',
+        additionalProperties: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              command: { type: 'string' },
+              workflow: { type: 'string' },
+              repositories: { type: 'array', items: { type: 'string' } },
+              mode: { enum: ['shadow', 'enforce'] }
+            },
+            required: ['command', 'workflow', 'repositories']
+          }
+        }
+      },
       githubReviewAutomationByCompanyId: {
         type: 'object',
         title: 'GitHub Review Automation',

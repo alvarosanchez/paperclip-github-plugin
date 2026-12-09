@@ -160,6 +160,18 @@ The worker needs `python3` 3.11 or later. The App needs *Checks* read and write,
 }
 ```
 
+### Comment workflows
+
+`githubCommentWorkflowsByCompanyId` replaces an `issue_comment` trigger, which starts a workflow run for every comment on every issue and pull request only to skip it. When someone with write access posts a new pull request comment whose first word is `command` (such as `/sonar`, optionally followed by the full 40 character SHA they reviewed), the plugin dispatches `workflow` on the default branch with the inputs `pr`, `sha` (empty when none was given) and `requested_by`, and reacts with eyes. An abbreviated SHA gets a reply instead, and comments from anyone else are ignored. Shadow mode, the default, only logs. The App needs Actions write and the *Issue comment* event.
+
+```json
+{
+  "<company id>": [
+    { "command": "/sonar", "workflow": "sonar-pr.yml", "repositories": ["micronaut-projects/*"], "mode": "enforce" }
+  ]
+}
+```
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.
