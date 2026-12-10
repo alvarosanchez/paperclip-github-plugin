@@ -24,6 +24,14 @@ Saving one company's settings MUST NOT change another company's.
 - With App credentials, the worker MUST sign an App JWT, exchange it for an installation token, cache the token and renew it before it expires. App credentials take precedence over a token for that company.
 - Without App credentials, the worker uses the company's token.
 
+## GitHub rate limits
+
+- Every Octokit the worker creates MUST use GitHub's throttling (rate limit waits) and retry (5xx and network errors) plugins, and MUST retry a rate limit only when its wait is at most 20 seconds.
+- A spent budget (a rate limit answer, or `x-ratelimit-remaining: 0`) MUST pause the company's installation until the reset: requests of any Octokit of that company in the meantime MUST fail without a call, with an error that carries the reset time.
+- The worker MUST log `x-ratelimit-remaining` per company and resource every 15 minutes, and every minute while it is below a tenth of the limit.
+- A review automation job that a rate limit stops (in the worker or in risk-tier.py) MUST NOT post a check. It MUST be stored in company state and queued again by the `review.deferred` job (every 5 minutes) once the reset has passed, at most 50 per run.
+- The files sync and scheduled workflows MUST run again on the next hourly job when a rate limit stopped part of a run.
+
 ## Webhook wakes
 
 - The plugin MUST declare one webhook endpoint, `github`.

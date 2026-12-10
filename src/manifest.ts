@@ -7,6 +7,7 @@ import { GITHUB_BACKLOG_JOB_KEY, GITHUB_BACKLOG_SCHEDULE } from './github-backlo
 import { GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, GITHUB_SCHEDULED_WORKFLOWS_SCHEDULE } from './github-scheduled-workflows.ts';
 import { GITHUB_FILES_SYNC_JOB_KEY, GITHUB_FILES_SYNC_SCHEDULE } from './github-files-sync.ts';
 import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
+import { GITHUB_REVIEW_DEFERRED_JOB_KEY, GITHUB_REVIEW_DEFERRED_SCHEDULE } from './github-rate-limit.ts';
 import { GITHUB_SYNC_PLUGIN_ID } from './plugin-id.ts';
 
 const require = createRequire(import.meta.url);
@@ -218,6 +219,12 @@ export const manifest: PaperclipPluginManifestV1 = {
       displayName: 'Sync common files from the template',
       description: 'When the template repository moves, and once a day, opens or updates one pull request per listed repository whose common files differ from the template.',
       schedule: GITHUB_FILES_SYNC_SCHEDULE
+    },
+    {
+      jobKey: GITHUB_REVIEW_DEFERRED_JOB_KEY,
+      displayName: 'Run rate-limited review automation again',
+      description: 'Every 5 minutes, queues again the risk tier, review policy and other review automation runs that a GitHub rate limit stopped, once it has reset.',
+      schedule: GITHUB_REVIEW_DEFERRED_SCHEDULE
     }
   ],
   webhooks: [

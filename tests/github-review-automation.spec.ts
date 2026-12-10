@@ -18,6 +18,7 @@ import {
   type GitHubReviewOctokit,
   type GitHubReviewRunInput
 } from '../src/github-review-automation.ts';
+import { GitHubRateLimitPausedError } from '../src/github-rate-limit.ts';
 
 const SHA = 'd1142b3b108d5cd32e233c1356b6281e0a1fcd7d';
 const config = normalizeGitHubReviewAutomationConfig({
@@ -278,6 +279,23 @@ test('a job reads the pinned script, the live rules and the base branch files, k
   assert.equal(checks[0].status, 'completed');
   assert.equal(checks[0].conclusion, 'neutral');
   assert.ok(reads.includes(`${template}@${SHA}:.github/scripts/risk-tier.py`));
+});
+
+test('a run that a GitHub rate limit stopped posts no check and asks to run again after the reset', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const { octokit, checks } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] });
+  await assert.rejects(runGitHubReviewJob(config, { command: 'review', repository: repository.full_name, number: 5 }, {
+    octokit, token: 't', logger: { info() {}, warn() {} }, loadState: async () => undefined, saveState: async () => {},
+    run: async () => ({
+      outcome: { conclusion: 'failure', title: 'x', summary: 's' }, exitCode: 1, stdout: '',
+      stderr: '::error::GitHub API rate limit reached (HTTP 403); it resets at 2099-01-01T00:00:00Z'
+    })
+  }), (error: unknown) => error instanceof GitHubRateLimitPausedError && error.resetAt === Date.parse('2099-01-01T00:00:00Z'));
+  assert.equal(checks.length, 0);
 });
 
 test('closed pull requests are skipped and a commit\'s open pull requests are found', async () => {

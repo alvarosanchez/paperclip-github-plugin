@@ -34,10 +34,12 @@
     "dev": "node ./scripts/build.mjs --watch",
     "dev:ui": "paperclip-plugin-dev-server --root . --ui-dir dist/ui --port 4177",
     "prepack": "pnpm build",
-    "test": "node --test tests/build-script.spec.mjs && tsx --test tests/github-app-auth.spec.ts tests/github-webhooks.spec.ts tests/github-fork-ci.spec.ts tests/github-issue-fields.spec.ts tests/github-review-automation.spec.ts tests/github-scheduled-workflows.spec.ts tests/github-files-sync.spec.ts tests/github-comment-workflows.spec.ts tests/agent-memory.spec.ts tests/github-branch-publish.spec.ts tests/plugin.spec.ts tests/invocation-scope-retry.spec.ts",
+    "test": "node --test tests/build-script.spec.mjs && tsx --test tests/github-app-auth.spec.ts tests/github-webhooks.spec.ts tests/github-fork-ci.spec.ts tests/github-issue-fields.spec.ts tests/github-review-automation.spec.ts tests/github-scheduled-workflows.spec.ts tests/github-files-sync.spec.ts tests/github-comment-workflows.spec.ts tests/agent-memory.spec.ts tests/github-branch-publish.spec.ts tests/plugin.spec.ts tests/invocation-scope-retry.spec.ts tests/github-rate-limit.spec.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@octokit/plugin-retry": "^8.1.1",
+    "@octokit/plugin-throttling": "^11.0.5",
     "@octokit/rest": "^22.0.1",
     "@paperclipai/plugin-sdk": "^2026.831.1",
     "react": "^19.3.1"

@@ -141,7 +141,7 @@ async function createGitHubAgentToolHarness(options: {
 
 test('manifest registers the settings page, the GitHub webhook, the wake sweep and the agent tools', () => {
   assert.deepEqual(manifest.ui?.slots?.map((slot) => slot.type), ['settingsPage']);
-  assert.deepEqual(manifest.jobs?.map((job) => [job.jobKey, job.schedule]), [['wakes.reconcile', '*/5 * * * *'], ['wakes.backlog', '17 * * * *'], ['workflows.scheduled', '7 * * * *'], ['files.sync', '37 * * * *']]);
+  assert.deepEqual(manifest.jobs?.map((job) => [job.jobKey, job.schedule]), [['wakes.reconcile', '*/5 * * * *'], ['wakes.backlog', '17 * * * *'], ['workflows.scheduled', '7 * * * *'], ['files.sync', '37 * * * *'], ['review.deferred', '*/5 * * * *']]);
   assert.equal(manifest.apiRoutes, undefined);
   assert.deepEqual(manifest.webhooks?.map((webhook) => webhook.endpointKey), ['github']);
   assert.ok(manifest.capabilities.includes('companies.read'), 'webhooks find the company by reading each company config');
