@@ -176,6 +176,16 @@ The worker needs `python3` 3.11 or later. The App needs *Checks* read and write,
 }
 ```
 
+### Files sync
+
+`githubFilesSyncByCompanyId` replaces a template's files-sync workflow, a nightly matrix of one Actions job per repository. What to sync stays in the template, in `manifestPath` (default `.github/files-sync.json`): the repositories, a workflows directory copied without its `exclude` list (as `rsync -F` did), single `files` (skipped where the target has `<file>.lock`), `mirror` directories copied with deletion (a target file with a `.lock` beside it is left alone), paths to `remove`, and the pull request's branch prefix, commit message, title, body and labels. When the template's default branch moves, and once a day at `hourUtc`, the `files.sync` job compares Git blob SHAs and modes through the API, without a clone, and for each repository whose default branch differs commits the changes on `<branchPrefix><branch>` (reset onto the current head each time) and opens or updates its pull request. A sync pull request with nothing left to change is closed. Shadow mode, the default, only logs. The App needs Contents, Pull requests and Workflows write.
+
+```json
+{
+  "<company id>": { "templateRepository": "micronaut-projects/micronaut-project-template", "hourUtc": 0, "mode": "enforce" }
+}
+```
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.

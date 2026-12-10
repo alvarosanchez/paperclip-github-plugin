@@ -5,6 +5,7 @@ import { GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
 import { GITHUB_WAKE_RECONCILE_JOB_KEY, GITHUB_WAKE_RECONCILE_SCHEDULE } from './github-wake-issues.ts';
 import { GITHUB_BACKLOG_JOB_KEY, GITHUB_BACKLOG_SCHEDULE } from './github-backlog.ts';
 import { GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, GITHUB_SCHEDULED_WORKFLOWS_SCHEDULE } from './github-scheduled-workflows.ts';
+import { GITHUB_FILES_SYNC_JOB_KEY, GITHUB_FILES_SYNC_SCHEDULE } from './github-files-sync.ts';
 import { GITHUB_WEBHOOK_ENDPOINT_KEY } from './github-webhooks.ts';
 import { GITHUB_SYNC_PLUGIN_ID } from './plugin-id.ts';
 
@@ -119,6 +120,21 @@ export const manifest: PaperclipPluginManifestV1 = {
         description: 'Company id to the mapping from type and status labels to GitHub issue Type and Status, kept in step on webhook events.',
         additionalProperties: { type: 'object' }
       },
+      githubFilesSyncByCompanyId: {
+        type: 'object',
+        title: 'Files Sync',
+        description: 'Company id to the template repository whose manifest (.github/files-sync.json) lists the repositories and common files to keep in step, with one pull request per repository.',
+        additionalProperties: {
+          type: 'object',
+          properties: {
+            templateRepository: { type: 'string' },
+            manifestPath: { type: 'string' },
+            hourUtc: { type: 'integer', minimum: 0, maximum: 23 },
+            mode: { enum: ['shadow', 'enforce'] }
+          },
+          required: ['templateRepository']
+        }
+      },
       githubScheduledWorkflowsByCompanyId: {
         type: 'object',
         title: 'Scheduled Workflows',
@@ -196,6 +212,12 @@ export const manifest: PaperclipPluginManifestV1 = {
       displayName: 'Dispatch scheduled workflows',
       description: 'Once a day per configured workflow, dispatches it on the default branch of each matching repository whose head moved since the workflow last succeeded there.',
       schedule: GITHUB_SCHEDULED_WORKFLOWS_SCHEDULE
+    },
+    {
+      jobKey: GITHUB_FILES_SYNC_JOB_KEY,
+      displayName: 'Sync common files from the template',
+      description: 'When the template repository moves, and once a day, opens or updates one pull request per listed repository whose common files differ from the template.',
+      schedule: GITHUB_FILES_SYNC_SCHEDULE
     }
   ],
   webhooks: [
