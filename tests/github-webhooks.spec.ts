@@ -18,7 +18,8 @@ import {
   normalizeGitHubEventRoutesLenient,
   readGitHubWebhookHeaders,
   renderGitHubEventPrompt,
-  summarizeGitHubCiConclusion
+  summarizeGitHubCiConclusion,
+  isGitHubMidStackPullRequest,
 } from '../src/github-webhooks.ts';
 
 function pullRequestPayload(overrides: Record<string, unknown> = {}, pullRequest: Record<string, unknown> = {}) {
@@ -483,4 +484,33 @@ test('draftsOnly routes wake for drafts only, once per head commit, and share a 
 
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', draftsOnly: true }]), /draftsOnly applies to pull_request/);
   assert.throws(() => normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', wakeGroup: 'a b' }]), /wakeGroup may only contain/);
+});
+
+test('skipMidStack routes wake only for the lowest and the top pull request of a stack', () => {
+  const [review] = normalizeGitHubEventRoutes([{ id: 'ai-review', event: 'ci_completed', agentId: 'reviewer', skipMidStack: true }]);
+  const [plain] = normalizeGitHubEventRoutes([{ id: 'plain', event: 'ci_completed', agentId: 'reviewer' }]);
+  const pr = (base: string, stack?: { position: number; size: number }) => ({
+    ...describeGitHubEvent('pull_request', {
+      action: 'completed',
+      repository: { full_name: 'micronaut-projects/micronaut-micrometer' },
+      sender: { login: 'graemerocher' },
+      pull_request: {
+        number: 1288,
+        user: { login: 'graemerocher', type: 'User' },
+        labels: [],
+        head: { sha: 'abc', ref: 'stack/37' },
+        base: { ref: base },
+        ...(stack ? { stack: { ...stack, base: { ref: '6.2.x', sha: 'def' } } } : {})
+      }
+    })!,
+    event: 'ci_completed' as const
+  });
+  const middle = pr('stack/36', { position: 38, size: 39 });
+  assert.equal(isGitHubMidStackPullRequest(middle), true);
+  assert.equal(explainGitHubRouteMismatch(review, middle), 'mid_stack');
+  assert.equal(explainGitHubRouteMismatch(plain, middle), undefined);
+  assert.equal(explainGitHubRouteMismatch(review, pr('6.2.x', { position: 1, size: 39 })), undefined);
+  assert.equal(explainGitHubRouteMismatch(review, pr('stack/38', { position: 39, size: 39 })), undefined);
+  assert.equal(explainGitHubRouteMismatch(review, pr('6.2.x')), undefined);
+  assert.throws(() => normalizeGitHubEventRoutes([{ id: 'x', event: 'issue_comment', agentId: 'reviewer', skipMidStack: true }]), /skipMidStack/);
 });

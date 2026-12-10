@@ -105,6 +105,12 @@ export interface GitHubEventRoute {
    */
   wakeGroup?: string;
   /**
+   * `pull_request` and `ci_completed` routes: skip pull requests in the middle of a GitHub stack,
+   * so only the lowest unmerged one and the top one wake the agent, as CI builds only those. A
+   * middle pull request wakes it once it becomes the lowest, when the stack below it merges.
+   */
+  skipMidStack?: boolean;
+  /**
    * Comment events only: wake only for comments on pull requests, never on plain issues, for an
    * agent that only works on pull requests (such as a reviewer answering mentions).
    */
@@ -265,6 +271,9 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
         throw new Error(`${label}: ${option} applies to comment events only.`);
       }
     }
+    if (record.skipMidStack === true && routeEvent !== 'pull_request' && routeEvent !== 'ci_completed') {
+      throw new Error(`${label}: skipMidStack applies to pull_request and ci_completed routes only.`);
+    }
     if (record.draftsOnly === true && routeEvent !== 'pull_request') {
       throw new Error(`${label}: draftsOnly applies to pull_request routes only.`);
     }
@@ -327,6 +336,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       addLabels,
       ...(record.draftsOnly === true ? { draftsOnly: true } : {}),
       ...(wakeGroup ? { wakeGroup } : {}),
+      ...(record.skipMidStack === true ? { skipMidStack: true } : {}),
       ...(record.pullRequestsOnly === true ? { pullRequestsOnly: true } : {}),
       ...(record.issuesOnly === true ? { issuesOnly: true } : {}),
       ...(record.followUp === true ? { followUp: true } : {}),
@@ -393,6 +403,8 @@ export interface GitHubEventSubject {
   /** Pull requests: the head branch. */
   headRef?: string;
   baseRef?: string;
+  /** Pull requests in a GitHub stack: the stack's base branch and this pull request's place in it. */
+  stack?: { baseRef?: string; position: number; size: number };
   senderLogin?: string;
   /** `labeled` and `unlabeled` actions: the label that changed. */
   label?: string;
@@ -438,6 +450,24 @@ function userLogin(value: unknown): string | undefined {
 
 function association(value: unknown): string | undefined {
   return asString(value)?.toLowerCase();
+}
+
+function describeStack(value: unknown): { stack?: GitHubEventSubject['stack'] } {
+  const stack = asRecord(value);
+  const position = asPositiveInteger(stack.position);
+  const size = asPositiveInteger(stack.size);
+  if (!position || !size) {
+    return {};
+  }
+  return { stack: { baseRef: asString(asRecord(stack.base).ref), position, size } };
+}
+
+/** Whether a pull request sits in the middle of a GitHub stack: neither the lowest unmerged one nor the top. */
+export function isGitHubMidStackPullRequest(subject: Pick<GitHubEventSubject, 'baseRef' | 'stack'>): boolean {
+  const stack = subject.stack;
+  if (!stack) return false;
+  if (stack.position === stack.size) return false;
+  return stack.baseRef !== undefined && subject.baseRef !== stack.baseRef;
 }
 
 function userIsBot(value: unknown): boolean {
@@ -490,6 +520,7 @@ function describeGitHubEventSubject(event: string, payload: unknown): GitHubEven
       headSha: asString(asRecord(pullRequest.head).sha),
       headRef: asString(asRecord(pullRequest.head).ref),
       baseRef: asString(asRecord(pullRequest.base).ref),
+      ...describeStack(pullRequest.stack),
       senderLogin,
       ...(event === 'pull_request' && label ? { label } : {}),
       ...(comment
@@ -687,6 +718,7 @@ export function explainGitHubRouteMismatch(
   } else if (subject.draft && !route.includeDrafts) {
     return 'draft';
   }
+  if (route.skipMidStack && isGitHubMidStackPullRequest(subject)) return 'mid_stack';
   const author = subject.authorLogin?.toLowerCase();
   if (author && route.excludedAuthors.includes(author)) return 'excluded_author';
   if (subject.headRef && route.excludedHeadPrefixes.some((prefix) => subject.headRef!.startsWith(prefix))) return 'excluded_head';
