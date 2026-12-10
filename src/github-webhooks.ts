@@ -94,6 +94,17 @@ export interface GitHubEventRoute {
    */
   ownPullRequestsOnly: boolean;
   /**
+   * `pull_request` routes only: wake only for draft pull requests, so an agent can review drafts on
+   * every push without waiting for CI, which skips drafts.
+   */
+  draftsOnly?: boolean;
+  /**
+   * Routes that share a group wake their agent once per pull request head commit between them: a
+   * `ci_completed` route and a `draftsOnly` route of the same group never both wake for one commit,
+   * so a draft reviewed before it was marked ready is not reviewed again when its CI finishes.
+   */
+  wakeGroup?: string;
+  /**
    * Comment events only: wake only for comments on pull requests, never on plain issues, for an
    * agent that only works on pull requests (such as a reviewer answering mentions).
    */
@@ -254,6 +265,13 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
         throw new Error(`${label}: ${option} applies to comment events only.`);
       }
     }
+    if (record.draftsOnly === true && routeEvent !== 'pull_request') {
+      throw new Error(`${label}: draftsOnly applies to pull_request routes only.`);
+    }
+    const wakeGroup = typeof record.wakeGroup === 'string' ? record.wakeGroup.trim() : '';
+    if (wakeGroup && !/^[A-Za-z0-9_.:-]{1,64}$/.test(wakeGroup)) {
+      throw new Error(`${label}: wakeGroup may only contain letters, digits, ".", "_", ":" and "-" (64 characters at most).`);
+    }
     if (record.pullRequestsOnly === true && record.issuesOnly === true) {
       throw new Error(`${label}: pullRequestsOnly and issuesOnly cannot both be set.`);
     }
@@ -307,6 +325,8 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       handoffLabels,
       ownPullRequestsOnly: record.ownPullRequestsOnly === true,
       addLabels,
+      ...(record.draftsOnly === true ? { draftsOnly: true } : {}),
+      ...(wakeGroup ? { wakeGroup } : {}),
       ...(record.pullRequestsOnly === true ? { pullRequestsOnly: true } : {}),
       ...(record.issuesOnly === true ? { issuesOnly: true } : {}),
       ...(record.followUp === true ? { followUp: true } : {}),
@@ -660,7 +680,11 @@ export function explainGitHubRouteMismatch(
   } else if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) {
     return 'bot_author';
   }
-  if (subject.draft && !route.includeDrafts) return 'draft';
+  if (route.draftsOnly) {
+    if (!subject.draft) return 'not_draft';
+  } else if (subject.draft && !route.includeDrafts) {
+    return 'draft';
+  }
   const author = subject.authorLogin?.toLowerCase();
   if (author && route.excludedAuthors.includes(author)) return 'excluded_author';
   if (subject.headRef && route.excludedHeadPrefixes.some((prefix) => subject.headRef!.startsWith(prefix))) return 'excluded_head';
@@ -752,6 +776,13 @@ export function renderGitHubEventPrompt(route: GitHubEventRoute, subject: GitHub
  * commit wake an agent once.
  */
 export function getGitHubWakeDedupeKey(route: GitHubEventRoute, subject: GitHubEventSubject, deliveryId: string): string {
+  if (route.wakeGroup && subject.headSha && (subject.event === 'ci_completed' || (route.draftsOnly && subject.event === 'pull_request'))) {
+    // One wake per head commit for the whole group: a draft review and the CI-finished review of the same commit.
+    return `group:${route.wakeGroup}|${subject.repository}#${subject.number}|head|${subject.headSha}`;
+  }
+  if (route.draftsOnly && subject.headSha) {
+    return `${route.id}|${subject.repository}#${subject.number}|head|${subject.headSha}`;
+  }
   if (subject.event === 'ci_completed' && subject.headSha) {
     return `${route.id}|${subject.repository}#${subject.number}|ci|${subject.headSha}`;
   }

@@ -439,3 +439,26 @@ test('followUp comment routes wake on any comment from a writer on items the App
   })!;
   assert.equal(explainGitHubRouteMismatch(issuesRoute!, onPullRequest, writer), 'not_issue');
 });
+
+test('draftsOnly routes wake for drafts only, once per head commit, and share a wake group with ci_completed', () => {
+  const [draftReview, ciReview] = normalizeGitHubEventRoutes([
+    { id: 'ai-review-draft', event: 'pull_request', agentId: 'reviewer', actions: ['opened', 'synchronize', 'reopened'], draftsOnly: true, wakeGroup: 'ai-review' },
+    { id: 'ai-review', event: 'ci_completed', agentId: 'reviewer', wakeGroup: 'ai-review' }
+  ]);
+  assert.equal(draftReview.draftsOnly, true);
+  assert.equal(draftReview.wakeGroup, 'ai-review');
+  const draftSubject = describeGitHubEvent('pull_request', pullRequestPayload({ action: 'synchronize' }, { draft: true }))!;
+  assert.equal(explainGitHubRouteMismatch(draftReview, draftSubject), undefined);
+  assert.equal(explainGitHubRouteMismatch(draftReview, describeGitHubEvent('pull_request', pullRequestPayload({ action: 'synchronize' }))!), 'not_draft');
+  assert.equal(explainGitHubRouteMismatch(draftReview, describeGitHubEvent('pull_request', pullRequestPayload({ action: 'ready_for_review' }, { draft: true }))!), 'action');
+
+  const ciSubject = { ...describeGitHubEvent('pull_request', pullRequestPayload({ action: 'completed' }))!, event: 'ci_completed' as const };
+  // The draft review of a commit and the CI-finished review of the same commit share one wake.
+  assert.equal(getGitHubWakeDedupeKey(draftReview, draftSubject, 'd-1'), getGitHubWakeDedupeKey(ciReview, ciSubject, 'd-2'));
+  assert.equal(getGitHubWakeDedupeKey(draftReview, draftSubject, 'd-1'), getGitHubWakeDedupeKey(draftReview, draftSubject, 'd-3'));
+  const nextPush = describeGitHubEvent('pull_request', pullRequestPayload({ action: 'synchronize' }, { draft: true, head: { sha: 'def456' } }))!;
+  assert.notEqual(getGitHubWakeDedupeKey(draftReview, nextPush, 'd-1'), getGitHubWakeDedupeKey(draftReview, draftSubject, 'd-1'));
+
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', draftsOnly: true }]), /draftsOnly applies to pull_request/);
+  assert.throws(() => normalizeGitHubEventRoutes([{ event: 'ci_completed', agentId: 'a', wakeGroup: 'a b' }]), /wakeGroup may only contain/);
+});

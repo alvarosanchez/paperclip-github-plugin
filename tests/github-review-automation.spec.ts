@@ -2,6 +2,10 @@ import { strict as assert } from 'node:assert';
 import test from 'node:test';
 
 import {
+  GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES,
+  markGitHubPullRequestReadyIfApproved,
+  matchesGitHubMarkReadyBase,
+  readGitHubAppVerdict,
   buildGitHubReviewArguments,
   clearGitHubReviewFileCache,
   describeGitHubReviewWork,
@@ -196,16 +200,25 @@ test('a script that cannot start gives a neutral check', async () => {
 function fakeOctokit(
   files: Record<string, string>,
   pullRequest: Record<string, unknown>,
-  ci: { runs?: unknown[]; statuses?: unknown[]; mergeError?: unknown; rules?: unknown[] } = {}
+  ci: { runs?: unknown[]; statuses?: unknown[]; mergeError?: unknown; rules?: unknown[]; reviews?: unknown[]; graphqlError?: unknown } = {}
 ) {
+  const graphqlCalls: Array<Record<string, unknown>> = [];
   const checks: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
   const merges: Array<Record<string, unknown>> = [];
   const deletedRefs: string[] = [];
   const octokit: GitHubReviewOctokit = {
+    graphql: (async (_query: string, variables?: Record<string, unknown>) => {
+      if (ci.graphqlError) {
+        throw ci.graphqlError;
+      }
+      graphqlCalls.push(variables ?? {});
+      return {};
+    }) as GitHubReviewOctokit['graphql'],
     rest: {
       pulls: {
         get: async () => ({ data: pullRequest }),
+        listReviews: async () => ({ data: ci.reviews ?? [] }),
         merge: async (params) => {
           if (ci.mergeError) {
             throw ci.mergeError;
@@ -241,7 +254,7 @@ function fakeOctokit(
       }
     }
   };
-  return { octokit, checks, reads, merges, deletedRefs };
+  return { octokit, checks, reads, merges, deletedRefs, graphqlCalls };
 }
 
 test('a job reads the pinned script, the live rules and the base branch files, keeps state and posts a check', async () => {
@@ -429,4 +442,89 @@ test('a T0 pull request runs the script\'s automerge for itself after its review
   assert.deepEqual(buildGitHubReviewArguments('automerge', 'enforce', 'micronaut-projects/micronaut-core', 5).slice(-7),
     ['automerge', '--owner', 'micronaut-projects', '--repository', 'micronaut-core', '--number', '5']);
   assert.ok(buildGitHubReviewArguments('automerge', 'shadow', 'micronaut-projects/micronaut-core', 5).includes('--dry-run'));
+});
+
+function draft(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    number: 5, state: 'open', draft: true, node_id: 'PR_node', head: { sha: 'head' }, base: { sha: 'base', ref: '4.10.x' },
+    labels: [], ...overrides
+  };
+}
+
+const markReadyDeps = (octokit: GitHubReviewOctokit, logs: string[] = []) => ({
+  octokit,
+  token: 'token',
+  appLogin: 'cliponaut[bot]',
+  logger: { info: (message: string) => { logs.push(message); }, warn: (message: string) => { logs.push(message); } },
+  loadState: async () => undefined,
+  saveState: async () => {}
+});
+
+test('markReady is optional and defaults to shadow on release branches', () => {
+  const base = { repositories: ['micronaut-projects/*'], scriptRef: SHA };
+  assert.equal(normalizeGitHubReviewAutomationConfig(base)?.markReady, undefined);
+  assert.deepEqual(normalizeGitHubReviewAutomationConfig({ ...base, markReady: {} })?.markReady,
+    { mode: 'shadow', baseBranches: ['master', 'main', '[0-9]+\\.[0-9]+\\.x'] });
+  assert.equal(normalizeGitHubReviewAutomationConfig({ ...base, markReady: { mode: 'enforce' } })?.markReady?.mode, 'enforce');
+  assert.throws(() => normalizeGitHubReviewAutomationConfig({ ...base, markReady: { baseBranches: ['('] } }), /not a valid regular expression/);
+});
+
+test('the base branch patterns match release branches only', () => {
+  const config = { mode: 'enforce' as const, baseBranches: GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES };
+  for (const branch of ['master', 'main', '4.10.x', '10.0.x']) {
+    assert.equal(matchesGitHubMarkReadyBase(config, branch), true, branch);
+  }
+  for (const branch of ['stack/02-common-tags', 'python/x', 'claude/dev-reload', '4.10.x-fix', 'xmaster', undefined]) {
+    assert.equal(matchesGitHubMarkReadyBase(config, branch), false, String(branch));
+  }
+});
+
+test('the App verdict is its last approval or change request; comments do not count, a dismissal takes it back', () => {
+  const app = (state: string, commit = 'c') => ({ user: { login: 'cliponaut[bot]' }, state, commit_id: commit });
+  assert.deepEqual(readGitHubAppVerdict([app('CHANGES_REQUESTED', 'a'), app('APPROVED', 'b'), app('COMMENTED', 'c')], 'cliponaut[bot]'),
+    { state: 'APPROVED', commitId: 'b' });
+  assert.deepEqual(readGitHubAppVerdict([app('APPROVED', 'a'), app('CHANGES_REQUESTED', 'b')], 'cliponaut[bot]'),
+    { state: 'CHANGES_REQUESTED', commitId: 'b' });
+  assert.equal(readGitHubAppVerdict([app('APPROVED', 'a'), app('DISMISSED', 'a')], 'cliponaut[bot]'), undefined);
+  assert.equal(readGitHubAppVerdict([{ user: { login: 'someone' }, state: 'APPROVED', commit_id: 'a' }], 'cliponaut[bot]'), undefined);
+});
+
+test('a draft whose head the App approved is marked ready on a release branch', async () => {
+  const { octokit, graphqlCalls } = fakeOctokit({}, {}, {
+    reviews: [{ user: { login: 'cliponaut[bot]' }, state: 'APPROVED', commit_id: 'head' }]
+  });
+  const result = await markGitHubPullRequestReadyIfApproved({ mode: 'enforce', baseBranches: GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES },
+    'micronaut-projects/micronaut-core', draft(), markReadyDeps(octokit));
+  assert.equal(result, 'marked ready');
+  assert.deepEqual(graphqlCalls, [{ pullRequestId: 'PR_node' }]);
+});
+
+test('shadow mode only logs; stacked drafts, older approvals and change requests stay drafts', async () => {
+  const approvedHead = [{ user: { login: 'cliponaut[bot]' }, state: 'APPROVED', commit_id: 'head' }];
+  const config = { mode: 'enforce' as const, baseBranches: GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES };
+  const cases: Array<[string, Record<string, unknown>, unknown[], string, 'shadow' | 'enforce']> = [
+    ['shadow', draft(), approvedHead, 'would mark ready', 'shadow'],
+    ['stacked', draft({ base: { sha: 'base', ref: 'stack/02-common-tags' } }), approvedHead, 'stacked', 'enforce'],
+    ['older commit', draft(), [{ user: { login: 'cliponaut[bot]' }, state: 'APPROVED', commit_id: 'older' }], 'not approved', 'enforce'],
+    ['changes requested', draft(), [...approvedHead, { user: { login: 'cliponaut[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'head' }], 'not approved', 'enforce'],
+    ['not a draft', draft({ draft: false }), approvedHead, 'skipped', 'enforce']
+  ];
+  for (const [name, pullRequest, reviews, expected, mode] of cases) {
+    const { octokit, graphqlCalls } = fakeOctokit({}, {}, { reviews });
+    const result = await markGitHubPullRequestReadyIfApproved({ ...config, mode }, 'micronaut-projects/micronaut-core', pullRequest, markReadyDeps(octokit));
+    assert.equal(result, expected, name);
+    assert.equal(graphqlCalls.length, 0, name);
+  }
+});
+
+test('a refused mark-ready call leaves the draft and is logged', async () => {
+  const logs: string[] = [];
+  const { octokit } = fakeOctokit({}, {}, {
+    reviews: [{ user: { login: 'cliponaut[bot]' }, state: 'APPROVED', commit_id: 'head' }],
+    graphqlError: new Error('Resource not accessible by integration')
+  });
+  const result = await markGitHubPullRequestReadyIfApproved({ mode: 'enforce', baseBranches: GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES },
+    'micronaut-projects/micronaut-core', draft(), markReadyDeps(octokit, logs));
+  assert.equal(result, 'skipped');
+  assert.match(logs.join('\n'), /stays a draft/);
 });
