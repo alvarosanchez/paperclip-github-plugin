@@ -76,6 +76,8 @@ export interface GitHubEventRoute {
   requiredLabels: string[];
   excludedLabels: string[];
   excludedAuthors: string[];
+  /** Pull requests whose head branch starts with one of these never wake the route, such as the App's own sync-files- branches. */
+  excludedHeadPrefixes: string[];
   /** Comment events only: wake only when the comment mentions the App (`@slug`). Defaults to true. */
   requireMention: boolean;
   /** Wake only for issues or pull requests opened by a maintainer, or by an external author. Defaults to any. */
@@ -299,6 +301,7 @@ export function normalizeGitHubEventRoutes(value: unknown): GitHubEventRoute[] {
       requiredLabels: normalizeStringList(record.requiredLabels, true),
       excludedLabels: normalizeStringList(record.excludedLabels, true),
       excludedAuthors: normalizeStringList(record.excludedAuthors, true),
+      excludedHeadPrefixes: normalizeStringList(record.excludedHeadPrefixes, false),
       requireMention: record.requireMention !== false,
       authorTrust: authorTrust as GitHubRouteAuthorTrust,
       handoffLabels,
@@ -367,6 +370,8 @@ export interface GitHubEventSubject {
   repositoryPrivate?: boolean;
   labels: string[];
   headSha?: string;
+  /** Pull requests: the head branch. */
+  headRef?: string;
   baseRef?: string;
   senderLogin?: string;
   /** `labeled` and `unlabeled` actions: the label that changed. */
@@ -463,6 +468,7 @@ function describeGitHubEventSubject(event: string, payload: unknown): GitHubEven
       draft: pullRequest.draft === true,
       labels: labelNames(pullRequest.labels),
       headSha: asString(asRecord(pullRequest.head).sha),
+      headRef: asString(asRecord(pullRequest.head).ref),
       baseRef: asString(asRecord(pullRequest.base).ref),
       senderLogin,
       ...(event === 'pull_request' && label ? { label } : {}),
@@ -657,6 +663,7 @@ export function explainGitHubRouteMismatch(
   if (subject.draft && !route.includeDrafts) return 'draft';
   const author = subject.authorLogin?.toLowerCase();
   if (author && route.excludedAuthors.includes(author)) return 'excluded_author';
+  if (subject.headRef && route.excludedHeadPrefixes.some((prefix) => subject.headRef!.startsWith(prefix))) return 'excluded_head';
   if (route.authorTrust !== 'any' && getGitHubTrustLevel(subject.authorAssociation) !== route.authorTrust) return 'author_trust';
 
   const labels = new Set(subject.labels.map((label) => label.toLowerCase()));
