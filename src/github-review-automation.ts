@@ -287,9 +287,13 @@ export function describeGitHubReviewWork(
   return undefined;
 }
 
-/** What one script run returned, as RISK_TIER_RESULT or, from older scripts, the exit code and step summary. */
+/**
+ * What one script run returned, as RISK_TIER_RESULT or, from older scripts, the exit code and step summary.
+ * `pending` is not a GitHub conclusion: the check is left in progress, as a wait that blocks the merge without
+ * reading as failed CI (an unmet review policy).
+ */
 export interface GitHubReviewOutcome {
-  conclusion: 'success' | 'failure' | 'neutral';
+  conclusion: 'success' | 'failure' | 'neutral' | 'pending';
   title: string;
   summary: string;
 }
@@ -308,6 +312,7 @@ export function readGitHubReviewOutcome(
     try {
       const parsed = JSON.parse(resultJson) as Record<string, unknown>;
       const conclusion = parsed.conclusion === 'success' || parsed.conclusion === 'failure' || parsed.conclusion === 'neutral'
+        || parsed.conclusion === 'pending'
         ? parsed.conclusion
         : undefined;
       if (conclusion) {
@@ -332,21 +337,24 @@ export function readGitHubReviewOutcome(
 
 function defaultTitle(command: GitHubReviewAutomationCommand, conclusion: GitHubReviewOutcome['conclusion']): string {
   const what = command === 'review' ? 'Review policy' : command === 'event' ? 'Risk tier' : command === 'automerge' ? 'T0 automerge' : 'Issue type';
-  return conclusion === 'success' ? `${what}: passed` : conclusion === 'neutral' ? `${what}: no verdict` : `${what}: failed`;
+  return conclusion === 'success' ? `${what}: passed`
+    : conclusion === 'neutral' ? `${what}: no verdict`
+      : conclusion === 'pending' ? `${what}: waiting` : `${what}: failed`;
 }
 
 /**
- * In shadow mode the checks never fail: a failure is reported as neutral, so that a shadow check
+ * In shadow mode the checks never fail or wait: a failure or a wait is reported as neutral, so that a shadow check
  * cannot hold anything up while the Actions workflows still decide.
  */
 export function shadowGitHubReviewOutcome(outcome: GitHubReviewOutcome): GitHubReviewOutcome {
-  if (outcome.conclusion !== 'failure') {
+  if (outcome.conclusion !== 'failure' && outcome.conclusion !== 'pending') {
     return outcome;
   }
+  const would = outcome.conclusion === 'pending' ? 'wait' : 'fail';
   return {
     conclusion: 'neutral',
-    title: `Shadow, would fail: ${outcome.title}`.slice(0, 200),
-    summary: `This check runs in shadow mode and never fails. Enforced, it would fail:\n\n${outcome.summary}`.slice(0, CHECK_SUMMARY_LIMIT)
+    title: `Shadow, would ${would}: ${outcome.title}`.slice(0, 200),
+    summary: `This check runs in shadow mode and never fails. Enforced, it would ${would}:\n\n${outcome.summary}`.slice(0, CHECK_SUMMARY_LIMIT)
   };
 }
 
@@ -607,9 +615,9 @@ export interface GitHubReviewOctokit {
         repo: string;
         name: string;
         head_sha: string;
-        status: 'completed';
-        conclusion: GitHubReviewOutcome['conclusion'];
-        completed_at: string;
+        status: 'completed' | 'in_progress';
+        conclusion?: Exclude<GitHubReviewOutcome['conclusion'], 'pending'>;
+        completed_at?: string;
         output: { title: string; summary: string };
         headers?: Record<string, string>;
       }): Promise<unknown>;
@@ -823,9 +831,10 @@ export async function runGitHubReviewJob(
     ...target,
     name: GITHUB_REVIEW_CHECK_NAMES[job.command],
     head_sha: headSha,
-    status: 'completed',
-    conclusion: result.outcome.conclusion,
-    completed_at: new Date().toISOString(),
+    // A wait stays in progress: as a required check it blocks the merge without showing as failed.
+    ...(result.outcome.conclusion === 'pending'
+      ? { status: 'in_progress' as const }
+      : { status: 'completed' as const, conclusion: result.outcome.conclusion, completed_at: new Date().toISOString() }),
     output: { title: result.outcome.title.slice(0, 200), summary: result.outcome.summary || result.outcome.title },
     headers: GITHUB_API_HEADERS
   });

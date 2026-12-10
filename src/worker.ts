@@ -56,6 +56,7 @@ import {
 import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import {
   describeGitHubReviewWork,
+  GITHUB_REVIEW_CHECK_NAMES,
   GitHubReviewQueue,
   normalizeGitHubReviewAutomationConfig,
   resolveGitHubReviewHeadPullRequests,
@@ -3645,6 +3646,11 @@ function extractGitHubCiContextRecords(
       const app = node.checkSuite?.app;
       const appId = typeof app?.id === 'string' && app.id.trim() ? app.id.trim() : undefined;
       const appSlug = typeof app?.slug === 'string' && app.slug.trim() ? app.slug.trim() : undefined;
+      // The review automation's review-policy check is a review gate, not CI: it waits in progress until the
+      // reviews are in, so counting it would keep CI unfinished (or red, from older plugins) after every build passed.
+      if (node.name === GITHUB_REVIEW_CHECK_NAMES.review && appSlug !== 'github-actions') {
+        continue;
+      }
       const producerIdentity = appId
         ? `app:${appId}`
         : appSlug
