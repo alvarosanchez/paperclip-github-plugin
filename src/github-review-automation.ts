@@ -37,7 +37,21 @@ export interface GitHubReviewAutomationConfig {
   commands: GitHubReviewAutomationCommand[];
   /** Merges files-sync pull requests once every check on their head passed. Enforce mode only. */
   syncMerge?: GitHubSyncMergeConfig;
+  /** Marks draft pull requests ready for review once the App's review approved their head. */
+  markReady?: GitHubMarkReadyConfig;
 }
+
+export interface GitHubMarkReadyConfig {
+  /** `shadow` only logs which pull requests it would mark ready; `enforce` marks them. */
+  mode: GitHubReviewAutomationMode;
+  /**
+   * Base branches whose drafts are marked ready, as anchored regular expressions. A pull request
+   * stacked on another one's branch matches none, so it stays a draft until it is retargeted.
+   */
+  baseBranches: string[];
+}
+
+export const GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES = ['master', 'main', '[0-9]+\\.[0-9]+\\.x'];
 
 export interface GitHubSyncMergeConfig {
   /** Logins whose pull requests are sync pull requests, such as micronaut-build. */
@@ -116,6 +130,23 @@ export function normalizeGitHubReviewAutomationConfig(value: unknown, label = 'r
     const method = value.syncMerge.mergeMethod;
     syncMerge = { authors, headPrefix, mergeMethod: method === 'merge' || method === 'rebase' ? method : 'squash' };
   }
+  let markReady: GitHubMarkReadyConfig | undefined;
+  if (isRecord(value.markReady)) {
+    const baseBranches = Array.isArray(value.markReady.baseBranches)
+      ? value.markReady.baseBranches.map(asString).filter((entry): entry is string => Boolean(entry))
+      : GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES;
+    for (const pattern of baseBranches) {
+      try {
+        new RegExp(`^(?:${pattern})$`);
+      } catch {
+        throw new Error(`${label}: markReady base branch pattern "${pattern}" is not a valid regular expression.`);
+      }
+    }
+    if (baseBranches.length === 0) {
+      throw new Error(`${label}: markReady needs at least one base branch pattern.`);
+    }
+    markReady = { mode: value.markReady.mode === 'enforce' ? 'enforce' : 'shadow', baseBranches };
+  }
   const typesafeApiKeyRef = asString(value.typesafeApiKeyRef)
     ?? (isRecord(value.typesafeApiKeyRef) && value.typesafeApiKeyRef.type === 'secret_ref' ? asString(value.typesafeApiKeyRef.secretId) : undefined);
   return {
@@ -127,7 +158,8 @@ export function normalizeGitHubReviewAutomationConfig(value: unknown, label = 'r
     ...(typesafeApiKeyRef ? { typesafeApiKeyRef } : {}),
     skipPrivateRepositories: value.skipPrivateRepositories !== false,
     commands,
-    ...(syncMerge ? { syncMerge } : {})
+    ...(syncMerge ? { syncMerge } : {}),
+    ...(markReady ? { markReady } : {})
   };
 }
 
@@ -549,9 +581,11 @@ const DEFAULT_BRANCH_REF = 'HEAD';
 
 /** The few Octokit calls the automation makes, so tests can stand in for GitHub. */
 export interface GitHubReviewOctokit {
+  graphql?: <T = unknown>(query: string, variables?: Record<string, unknown>) => Promise<T>;
   rest: {
     pulls: {
       get(params: { owner: string; repo: string; pull_number: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      listReviews(params: { owner: string; repo: string; pull_number: number; per_page?: number; page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       merge(params: { owner: string; repo: string; pull_number: number; sha: string; merge_method: 'squash' | 'merge' | 'rebase'; headers?: Record<string, string> }): Promise<unknown>;
     };
     git: {
@@ -714,6 +748,11 @@ export async function runGitHubReviewJob(
     }
     if (job.command === 'event' && pullRequest.draft === true) {
       return undefined;
+    }
+    if (job.command === 'review' && pullRequest.draft === true && config.markReady) {
+      // A draft the App approved is marked ready; GitHub's ready_for_review event then runs the
+      // classification, CI and the review policy. The policy still runs on this draft now.
+      await markGitHubPullRequestReadyIfApproved(config.markReady, job.repository, pullRequest, deps);
     }
     headSha = isRecord(pullRequest.head) ? asString(pullRequest.head.sha) : undefined;
     const base = isRecord(pullRequest.base) ? asString(pullRequest.base.sha) : undefined;
@@ -999,4 +1038,94 @@ export async function mergeGitHubSyncPullRequest(
     await deps.octokit.rest.git.deleteRef({ ...target, ref: `heads/${ref}`, headers: GITHUB_API_HEADERS }).catch(() => undefined);
   }
   return 'merged';
+}
+
+const MARK_READY_MUTATION = `
+  mutation GitHubMarkPullRequestReady($pullRequestId: ID!) {
+    markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+      pullRequest { isDraft }
+    }
+  }
+`;
+
+/** The App's last verdict on a pull request: its last review that approved or asked for changes. */
+export function readGitHubAppVerdict(
+  reviews: unknown[],
+  appLogin: string
+): { state: 'APPROVED' | 'CHANGES_REQUESTED'; commitId?: string } | undefined {
+  let verdict: { state: 'APPROVED' | 'CHANGES_REQUESTED'; commitId?: string } | undefined;
+  for (const review of reviews.filter(isRecord)) {
+    const login = isRecord(review.user) ? asString(review.user.login)?.toLowerCase() : undefined;
+    const state = asString(review.state)?.toUpperCase();
+    if (login !== appLogin.toLowerCase()) {
+      continue;
+    }
+    if (state === 'APPROVED' || state === 'CHANGES_REQUESTED') {
+      verdict = { state, ...(asString(review.commit_id) ? { commitId: asString(review.commit_id)!.toLowerCase() } : {}) };
+    } else if (state === 'DISMISSED') {
+      verdict = undefined;
+    }
+  }
+  return verdict;
+}
+
+export function matchesGitHubMarkReadyBase(config: GitHubMarkReadyConfig, baseRef: string | undefined): boolean {
+  return baseRef !== undefined && config.baseBranches.some((pattern) => new RegExp(`^(?:${pattern})$`).test(baseRef));
+}
+
+/**
+ * Marks a draft ready for review when the App's last verdict approves its head commit and it targets
+ * a release branch. Never converts anything to draft. Shadow mode only logs. A refused call is
+ * logged and the draft stays as it is, so the author can still mark it ready.
+ */
+export async function markGitHubPullRequestReadyIfApproved(
+  config: GitHubMarkReadyConfig,
+  repository: string,
+  pullRequest: Record<string, unknown>,
+  deps: GitHubReviewDependencies
+): Promise<'marked ready' | 'would mark ready' | 'not approved' | 'stacked' | 'skipped'> {
+  if (pullRequest.state !== 'open' || pullRequest.draft !== true || !deps.appLogin) {
+    return 'skipped';
+  }
+  const number = Number(pullRequest.number);
+  const headSha = isRecord(pullRequest.head) ? asString(pullRequest.head.sha)?.toLowerCase() : undefined;
+  const baseRef = isRecord(pullRequest.base) ? asString(pullRequest.base.ref) : undefined;
+  const meta = { repository, number, headSha, baseRef, mode: config.mode };
+  if (!matchesGitHubMarkReadyBase(config, baseRef)) {
+    return 'stacked';
+  }
+  const target = splitRepository(repository);
+  const reviews: unknown[] = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const { data } = await deps.octokit.rest.pulls.listReviews({ ...target, pull_number: number, per_page: 100, page, headers: GITHUB_API_HEADERS });
+    const pageReviews = Array.isArray(data) ? data : [];
+    reviews.push(...pageReviews);
+    if (pageReviews.length < 100) {
+      break;
+    }
+  }
+  const verdict = readGitHubAppVerdict(reviews, deps.appLogin);
+  if (!headSha || verdict?.state !== 'APPROVED' || verdict.commitId !== headSha) {
+    return 'not approved';
+  }
+  if (config.mode === 'shadow') {
+    deps.logger.info('Draft pull request would be marked ready for review (shadow mode).', meta);
+    return 'would mark ready';
+  }
+  const nodeId = asString(pullRequest.node_id);
+  if (!nodeId || !deps.octokit.graphql) {
+    deps.logger.warn('Draft pull request could not be marked ready: no node id or GraphQL client.', meta);
+    return 'skipped';
+  }
+  try {
+    await deps.octokit.graphql(MARK_READY_MUTATION, { pullRequestId: nodeId });
+  } catch (error) {
+    deps.logger.warn('Draft pull request could not be marked ready; it stays a draft.', {
+      ...meta,
+      error: error instanceof Error ? error.message : String(error)
+    });
+    return 'skipped';
+  }
+  deps.logger.info('Draft pull request marked ready for review after the App approved it.', meta);
+  return 'marked ready';
 }

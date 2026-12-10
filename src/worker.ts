@@ -2608,7 +2608,7 @@ async function giveUpGitHubWake(
   }
 
   const retry = appSlug ? ` Mention @${appSlug} to try again.` : '';
-  if (item.pull_request && route.event === 'ci_completed' && !route.ownPullRequestsOnly) {
+  if (item.pull_request && (route.event === 'ci_completed' || route.draftsOnly) && !route.ownPullRequestsOnly) {
     const { data: pullRequest } = await octokit.rest.pulls.get({ ...target, pull_number: origin.number });
     await octokit.rest.pulls.createReview({
       ...target,
