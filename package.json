@@ -1,6 +1,6 @@
 {
   "name": "paperclip-github-plugin",
-  "version": "0.47.0",
+  "version": "0.49.0",
   "description": "Paperclip plugin that gives agents a GitHub App identity, GitHub tools, webhook wakes and shared memory.",
   "license": "Apache-2.0",
   "type": "module",
