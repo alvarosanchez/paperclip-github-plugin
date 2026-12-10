@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Octokit } from '@octokit/rest';
+import { retry } from '@octokit/plugin-retry';
+import { throttling } from '@octokit/plugin-throttling';
 import { definePlugin, startWorkerRpcHost, type EnvSecretRefBinding, type PluginEntityRecord, type PluginPerformActionContext, type PluginWebhookInput, type ToolResult, type ToolRunContext } from '@paperclipai/plugin-sdk';
 import { getGitHubAgentToolDeclaration, GITHUB_AGENT_BRANCH_PREFIX } from './github-agent-tools.ts';
 import { approveForkPullRequestWorkflows } from './github-fork-ci.ts';
@@ -81,6 +83,12 @@ import {
   type GitHubFilesSyncConfig,
   type GitHubFilesSyncOctokit
 } from './github-files-sync.ts';
+import {
+  GITHUB_RATE_LIMIT_MAX_WAIT_MS,
+  GITHUB_REVIEW_DEFERRED_JOB_KEY,
+  GitHubRateLimitPausedError,
+  githubRateLimitGate
+} from './github-rate-limit.ts';
 import {
   isGitHubCommentCommandCandidate,
   normalizeGitHubCommentWorkflows,
@@ -1165,13 +1173,55 @@ function getGitHubOctokitRequestPath(url: unknown, baseUrl: unknown): string | u
   }
 }
 
-function createGitHubOctokit(
+/** Octokit with GitHub's recommended throttling (rate limit waits) and retries (5xx, network). */
+const RateLimitedOctokit = Octokit.plugin(retry, throttling);
+
+/**
+ * Asks to retry a request that hit a rate limit only when the wait is short; a longer one pauses
+ * the installation, so every Octokit of the company fails fast until the reset.
+ */
+function handleGitHubRateLimit(
+  ctx: Pick<PluginSetupContext, 'logger'>,
+  context: GitHubOctokitLogContext,
+  kind: 'primary' | 'secondary',
+  retryAfterSeconds: number,
+  options: { method?: string; url?: string },
+  retryCount: number
+): boolean {
+  const waitMs = Math.max(retryAfterSeconds, 1) * 1_000;
+  const retrying = retryCount < 2 && waitMs <= GITHUB_RATE_LIMIT_MAX_WAIT_MS;
+  if (context.companyId) {
+    githubRateLimitGate.pause(context.companyId, Date.now() + waitMs);
+  }
+  ctx.logger.warn(retrying ? 'GitHub rate limit hit; retrying after the wait.' : 'GitHub rate limit hit; pausing until it resets.', {
+    ...buildGitHubOctokitLogMetadata(context),
+    kind,
+    method: options.method,
+    path: getGitHubOctokitRequestPath(options.url, undefined),
+    retryAfterSeconds,
+    retryCount,
+    resetAt: new Date(Date.now() + waitMs).toISOString()
+  });
+  return retrying;
+}
+
+export function createGitHubOctokit(
   ctx: Pick<PluginSetupContext, 'logger'>,
   token: string,
-  context: GitHubOctokitLogContext = {}
+  context: GitHubOctokitLogContext = {},
+  fetchForTests?: typeof fetch
 ): Octokit {
-  const octokit = new Octokit({
+  const octokit: Octokit = new RateLimitedOctokit({
     auth: token,
+    ...(fetchForTests ? { request: { fetch: fetchForTests } } : {}),
+    throttle: {
+      onRateLimit: (retryAfter: number, options: { method?: string; url?: string }, _octokit: unknown, retryCount: number) =>
+        handleGitHubRateLimit(ctx, context, 'primary', retryAfter, options, retryCount),
+      onSecondaryRateLimit: (retryAfter: number, options: { method?: string; url?: string }, _octokit: unknown, retryCount: number) =>
+        handleGitHubRateLimit(ctx, context, 'secondary', retryAfter, options, retryCount)
+    },
+    // The throttling plugin owns rate limit answers (403 and 429); this one retries 5xx and network errors.
+    retry: { doNotRetry: [400, 401, 403, 404, 410, 422, 429, 451], retries: 2 },
     log: {
       debug: () => undefined,
       info: () => undefined,
@@ -1185,6 +1235,30 @@ function createGitHubOctokit(
     }
   });
 
+  const gateKey = context.companyId;
+  if (gateKey) {
+    // Outermost: a paused installation spends no call, and every answer's budget is recorded.
+    octokit.hook.wrap('request', async (request, options) => {
+      let pause = githubRateLimitGate.pausedUntil(gateKey);
+      if (pause && pause.until - Date.now() <= GITHUB_RATE_LIMIT_MAX_WAIT_MS) {
+        await new Promise((resolve) => setTimeout(resolve, Math.max(pause!.until - Date.now(), 0)));
+        pause = githubRateLimitGate.pausedUntil(gateKey);
+      }
+      if (pause) {
+        throw new GitHubRateLimitPausedError(pause.until, pause.resource);
+      }
+      try {
+        const response = await request(options);
+        githubRateLimitGate.observe(gateKey, response.headers, ctx.logger, buildGitHubOctokitLogMetadata(context));
+        return response;
+      } catch (error) {
+        const headers = isPlainRecord(error) && isPlainRecord(error.response) ? error.response.headers : undefined;
+        githubRateLimitGate.observe(gateKey, headers, ctx.logger, buildGitHubOctokitLogMetadata(context));
+        throw error;
+      }
+    });
+  }
+
   if (context.logFailures === false) {
     return octokit;
   }
@@ -1196,7 +1270,11 @@ function createGitHubOctokit(
     try {
       return await request(options);
     } catch (error) {
+      if (error instanceof GitHubRateLimitPausedError) {
+        throw error;
+      }
       const responseMessage = getErrorResponseDataMessage(error);
+      const remaining = getErrorResponseHeaders(error)['x-ratelimit-remaining'];
       ctx.logger.warn('GitHub API request failed.', {
         ...buildGitHubOctokitLogMetadata(context),
         method: requestOptions.method,
@@ -1205,6 +1283,7 @@ function createGitHubOctokit(
         requestId: getGitHubRequestId(error) ?? null,
         durationMs: Date.now() - start,
         error: getErrorMessage(error),
+        ...(remaining !== undefined ? { rateLimitRemaining: remaining } : {}),
         ...(responseMessage ? { responseMessage } : {})
       });
       throw error;
@@ -1878,11 +1957,22 @@ async function runGitHubFilesSyncJob(ctx: PluginSetupContext, now: Date = new Da
       }
       // Remembered first, so a failing run is not repeated every hour; the next day runs again.
       await ctx.state.set(scope, { day: now.toISOString().slice(0, 10) });
+    } catch (error) {
+      ctx.logger.warn('Files sync failed.', { companyId, error: getErrorMessage(error) });
+      continue;
+    }
+    const hitsBefore = githubRateLimitGate.hits(companyId);
+    try {
       const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_files_sync' }) as unknown as GitHubFilesSyncOctokit;
       const template = await readGitHubFilesSyncTemplate(config, octokit);
       await runGitHubFilesSync(config, template, octokit, ctx.logger);
     } catch (error) {
       ctx.logger.warn('Files sync failed.', { companyId, error: getErrorMessage(error) });
+    }
+    if (githubRateLimitGate.hits(companyId) > hitsBefore) {
+      // A rate limit stopped some repositories: the next hourly run after the reset syncs again.
+      ctx.logger.warn('Files sync hit a GitHub rate limit; it runs again next hour.', { companyId });
+      await ctx.state.set(scope, state);
     }
   }
 }
@@ -1901,6 +1991,7 @@ async function runGitHubScheduledWorkflows(ctx: PluginSetupContext, now: Date = 
     const lastDays: Record<string, string> = isPlainRecord(stored)
       ? Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       : {};
+    const previousDays = { ...lastDays };
     const due = workflows.filter((workflow) => isGitHubScheduledWorkflowDue(workflow, lastDays[workflow.id], now));
     if (due.length === 0) {
       continue;
@@ -1916,10 +2007,21 @@ async function runGitHubScheduledWorkflows(ctx: PluginSetupContext, now: Date = 
       // Remembered first, so a failure is not retried every hour; tomorrow runs again.
       lastDays[workflow.id] = day;
       await ctx.state.set(scope, lastDays);
+      const hitsBefore = githubRateLimitGate.hits(companyId);
       try {
         await runGitHubScheduledWorkflow(workflow, octokit as unknown as GitHubScheduledWorkflowOctokit, ctx.logger);
       } catch (error) {
         ctx.logger.warn('A scheduled workflow run failed.', { companyId, id: workflow.id, error: getErrorMessage(error) });
+      }
+      if (githubRateLimitGate.hits(companyId) > hitsBefore) {
+        // A rate limit stopped some repositories: the next hourly run after the reset dispatches again.
+        ctx.logger.warn('A scheduled workflow hit a GitHub rate limit; it runs again next hour.', { companyId, id: workflow.id });
+        if (previousDays[workflow.id] === undefined) {
+          delete lastDays[workflow.id];
+        } else {
+          lastDays[workflow.id] = previousDays[workflow.id]!;
+        }
+        await ctx.state.set(scope, lastDays);
       }
     }
   }
@@ -2016,21 +2118,7 @@ async function scheduleGitHubReviewAutomation(
   if (!work) {
     return;
   }
-  const enqueue = (job: GitHubReviewJob) => {
-    githubReviewQueue.enqueue(`${company.companyId}|${job.command}|${job.repository.toLowerCase()}#${job.number}`, async () => {
-      try {
-        await runGitHubReviewJob(config, job, await createGitHubReviewDependencies(ctx, company, config));
-      } catch (error) {
-        ctx.logger.warn('Review automation could not run.', {
-          companyId: company.companyId,
-          repository: job.repository,
-          number: job.number,
-          command: job.command,
-          error: getErrorMessage(error)
-        });
-      }
-    });
-  };
+  const enqueue = (job: GitHubReviewJob) => enqueueGitHubReviewJob(ctx, company, job);
   work.jobs.forEach(enqueue);
   if (work.head) {
     try {
@@ -2047,6 +2135,166 @@ async function scheduleGitHubReviewAutomation(
         error: getErrorMessage(error)
       });
     }
+  }
+}
+
+function getGitHubReviewJobKey(job: Pick<GitHubReviewJob, 'command' | 'repository' | 'number'>): string {
+  return `${job.command}|${job.repository.toLowerCase()}#${job.number}`;
+}
+
+/**
+ * Queues one review automation run. While the company's installation is paused by a rate limit,
+ * or when one stops the run, the job is stored and runs again after the reset.
+ */
+function enqueueGitHubReviewJob(ctx: PluginSetupContext, company: GitHubWebhookCompany, job: GitHubReviewJob): void {
+  const config = company.reviewAutomation!;
+  githubReviewQueue.enqueue(`${company.companyId}|${getGitHubReviewJobKey(job)}`, async () => {
+    const pause = githubRateLimitGate.pausedUntil(company.companyId);
+    if (pause) {
+      await deferGitHubReviewJob(ctx, company.companyId, job, pause.until);
+      return;
+    }
+    try {
+      await runGitHubReviewJob(config, job, await createGitHubReviewDependencies(ctx, company, config));
+    } catch (error) {
+      const rateLimit = getGitHubRateLimitPauseDetails(error);
+      if (rateLimit) {
+        const until = Date.parse(rateLimit.resetAt);
+        githubRateLimitGate.pause(company.companyId, until, rateLimit.resource);
+        await deferGitHubReviewJob(ctx, company.companyId, job, until);
+        return;
+      }
+      ctx.logger.warn('Review automation could not run.', {
+        companyId: company.companyId,
+        repository: job.repository,
+        number: job.number,
+        command: job.command,
+        error: getErrorMessage(error)
+      });
+    }
+  });
+}
+
+interface GitHubDeferredReviewJob {
+  key: string;
+  command: GitHubReviewJob['command'];
+  repository: string;
+  number: number;
+  notBefore: string;
+  hasPayload: boolean;
+}
+
+const GITHUB_REVIEW_DEFERRED_STATE_KEY = 'paperclip-github-plugin-review-deferred';
+const GITHUB_REVIEW_DEFERRED_PAYLOAD_STATE_KEY_PREFIX = 'paperclip-github-plugin-review-deferred-payload:';
+/** Deferred jobs kept per company; the oldest go first when more pile up. */
+const GITHUB_REVIEW_DEFERRED_LIMIT = 500;
+/** Deferred jobs requeued per run of the job, so a backlog after a reset does not spend the new budget at once. */
+const GITHUB_REVIEW_DEFERRED_BATCH = 50;
+
+function getGitHubReviewDeferredScope(companyId: string) {
+  return { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_REVIEW_DEFERRED_STATE_KEY };
+}
+
+function getGitHubReviewDeferredPayloadScope(companyId: string, key: string) {
+  return { scopeKind: 'company' as const, scopeId: companyId, stateKey: `${GITHUB_REVIEW_DEFERRED_PAYLOAD_STATE_KEY_PREFIX}${key}` };
+}
+
+async function readGitHubDeferredReviewJobs(ctx: PluginSetupContext, companyId: string): Promise<GitHubDeferredReviewJob[]> {
+  const stored = await ctx.state.get(getGitHubReviewDeferredScope(companyId));
+  const jobs = isPlainRecord(stored) && Array.isArray(stored.jobs) ? stored.jobs : [];
+  return jobs.filter((job): job is GitHubDeferredReviewJob => isPlainRecord(job)
+    && typeof job.key === 'string' && typeof job.command === 'string' && typeof job.repository === 'string'
+    && typeof job.number === 'number' && typeof job.notBefore === 'string');
+}
+
+/** Serializes changes to the deferred list, since webhooks and the job change it concurrently. */
+let githubReviewDeferredLock: Promise<unknown> = Promise.resolve();
+
+function withGitHubReviewDeferredLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = githubReviewDeferredLock.then(fn, fn);
+  githubReviewDeferredLock = next.catch(() => undefined);
+  return next;
+}
+
+async function deferGitHubReviewJob(ctx: PluginSetupContext, companyId: string, job: GitHubReviewJob, until: number): Promise<void> {
+  const key = getGitHubReviewJobKey(job);
+  const notBefore = new Date(Math.max(until, Date.now() + 1_000)).toISOString();
+  try {
+    await withGitHubReviewDeferredLock(async () => {
+      const jobs = (await readGitHubDeferredReviewJobs(ctx, companyId)).filter((entry) => entry.key !== key);
+      if (job.payload) {
+        await ctx.state.set(getGitHubReviewDeferredPayloadScope(companyId, key), job.payload);
+      }
+      jobs.push({ key, command: job.command, repository: job.repository, number: job.number, notBefore, hasPayload: Boolean(job.payload) });
+      const dropped = jobs.splice(0, Math.max(jobs.length - GITHUB_REVIEW_DEFERRED_LIMIT, 0));
+      for (const entry of dropped) {
+        if (entry.hasPayload) {
+          await ctx.state.delete(getGitHubReviewDeferredPayloadScope(companyId, entry.key));
+        }
+      }
+      await ctx.state.set(getGitHubReviewDeferredScope(companyId), { jobs });
+    });
+    ctx.logger.warn('Review automation deferred until the GitHub rate limit resets.', {
+      companyId,
+      repository: job.repository,
+      number: job.number,
+      command: job.command,
+      notBefore
+    });
+  } catch (error) {
+    ctx.logger.warn('Review automation could not defer a rate-limited job.', {
+      companyId,
+      repository: job.repository,
+      number: job.number,
+      command: job.command,
+      error: getErrorMessage(error)
+    });
+  }
+}
+
+/** Every 5 minutes: queues again the review automation jobs a rate limit deferred, once it has reset. */
+async function runGitHubDeferredReviewJobs(ctx: PluginSetupContext, now = Date.now()): Promise<void> {
+  for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
+    if (githubRateLimitGate.pausedUntil(companyId)) {
+      continue;
+    }
+    const config = await getResolvedConfig(ctx, companyId);
+    const reviewAutomation = config.githubReviewAutomationByCompanyId?.[companyId];
+    const due = await withGitHubReviewDeferredLock(async () => {
+      const jobs = await readGitHubDeferredReviewJobs(ctx, companyId);
+      if (jobs.length === 0) {
+        return [];
+      }
+      const ready = (reviewAutomation ? jobs.filter((job) => Date.parse(job.notBefore) <= now) : jobs).slice(0, GITHUB_REVIEW_DEFERRED_BATCH);
+      if (ready.length === 0) {
+        return [];
+      }
+      const taken = new Set(ready.map((job) => job.key));
+      await ctx.state.set(getGitHubReviewDeferredScope(companyId), { jobs: jobs.filter((job) => !taken.has(job.key)) });
+      const withPayloads: GitHubReviewJob[] = [];
+      for (const job of ready) {
+        let payload: Record<string, unknown> | undefined;
+        if (job.hasPayload) {
+          const scope = getGitHubReviewDeferredPayloadScope(companyId, job.key);
+          const stored = await ctx.state.get(scope);
+          payload = isPlainRecord(stored) ? stored : undefined;
+          await ctx.state.delete(scope);
+        }
+        withPayloads.push({ command: job.command, repository: job.repository, number: job.number, ...(payload ? { payload } : {}) });
+      }
+      return withPayloads;
+    });
+    if (!reviewAutomation || due.length === 0) {
+      continue;
+    }
+    ctx.logger.info('Review automation runs deferred jobs again.', { companyId, count: due.length });
+    const company: GitHubWebhookCompany = {
+      companyId,
+      routes: [],
+      reviewAutomation,
+      ...(config.githubAppsByCompanyId?.[companyId]?.slug ? { appSlug: config.githubAppsByCompanyId[companyId].slug } : {})
+    };
+    due.forEach((job) => enqueueGitHubReviewJob(ctx, company, job));
   }
 }
 
@@ -7174,6 +7422,7 @@ const plugin = definePlugin({
     ctx.jobs.register(GITHUB_BACKLOG_JOB_KEY, () => runGitHubBacklog(ctx));
     ctx.jobs.register(GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, () => runGitHubScheduledWorkflows(ctx));
     ctx.jobs.register(GITHUB_FILES_SYNC_JOB_KEY, () => runGitHubFilesSyncJob(ctx));
+    ctx.jobs.register(GITHUB_REVIEW_DEFERRED_JOB_KEY, () => runGitHubDeferredReviewJobs(ctx));
   },
   async onShutdown() {
     pluginRuntimeContext = null;

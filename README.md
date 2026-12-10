@@ -187,6 +187,10 @@ The worker needs `python3` 3.11 or later. The App needs *Checks* read and write,
 }
 ```
 
+### GitHub rate limits
+
+Agents, webhooks and jobs share one App installation budget. Every GitHub client uses Octokit's throttling and retry plugins: a rate limit that lifts within 20 seconds is waited out, a longer one pauses the company's installation until the reset, and calls in the meantime fail at once with the reset time (agent tools return it as their error). Review automation runs stopped by a rate limit post no check; the `review.deferred` job runs them again after the reset. The files sync and scheduled workflows run again the next hour. The worker logs the remaining budget (`GitHub rate limit status.`) every 15 minutes, and every minute while it is below 10% (`GitHub rate limit is low.`).
+
 ### Granting the tools to agents
 
 Paperclip's tool gateway is fail-closed: an agent sees no `paperclip-github-plugin:*` tools until a tool profile includes them. Plugin tools carry no connection or catalog id, so only `tool_name` and `risk_level` selectors (or `defaultAction: "allow"`) can match them. Give each agent only the tools it needs: create a profile with `defaultAction: "deny"` and one `tool_name` include entry per tool, using the namespaced name such as `paperclip-github-plugin:submit_pull_request_review`, and bind it to the agent or the company.

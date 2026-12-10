@@ -14,6 +14,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { Buffer } from 'node:buffer';
 import { dirname, join } from 'node:path';
+import { GitHubRateLimitPausedError, readGitHubScriptRateLimit } from './github-rate-limit.ts';
 
 export type GitHubReviewAutomationMode = 'shadow' | 'enforce';
 export type GitHubReviewAutomationCommand = 'event' | 'review' | 'issue' | 'automerge';
@@ -760,6 +761,11 @@ export async function runGitHubReviewJob(
   if (result.state) {
     await deps.saveState(stateKey, result.state);
   }
+  // A run that GitHub's rate limit stopped decided nothing: no check, so the job runs again after the reset.
+  const limitedUntil = readGitHubScriptRateLimit(result.exitCode, result.stderr);
+  if (limitedUntil !== undefined) {
+    throw new GitHubRateLimitPausedError(limitedUntil);
+  }
 
   const meta = {
     repository: job.repository,
@@ -803,6 +809,10 @@ export async function runGitHubReviewJob(
       ...(deps.appLogin ? { appLogin: deps.appLogin } : {}),
       ...((result.state ?? state) ? { state: result.state ?? state } : {})
     });
+    const mergeLimitedUntil = readGitHubScriptRateLimit(merge.exitCode, merge.stderr);
+    if (mergeLimitedUntil !== undefined) {
+      throw new GitHubRateLimitPausedError(mergeLimitedUntil);
+    }
     deps.logger.info('T0 automerge ran.', {
       repository: job.repository,
       number: job.number,
