@@ -72,6 +72,16 @@ import {
   type GitHubScheduledWorkflowOctokit
 } from './github-scheduled-workflows.ts';
 import {
+  GITHUB_FILES_SYNC_JOB_KEY,
+  GITHUB_FILES_SYNC_STATE_KEY,
+  isGitHubFilesSyncDue,
+  normalizeGitHubFilesSyncConfig,
+  readGitHubFilesSyncTemplate,
+  runGitHubFilesSync,
+  type GitHubFilesSyncConfig,
+  type GitHubFilesSyncOctokit
+} from './github-files-sync.ts';
+import {
   isGitHubCommentCommandCandidate,
   normalizeGitHubCommentWorkflows,
   readGitHubCommentCommand,
@@ -218,6 +228,8 @@ interface GitHubSyncConfig {
   githubReviewAutomationByCompanyId?: Record<string, GitHubReviewAutomationConfig>;
   /** Company id to the workflows the plugin dispatches once a day where the default branch moved. */
   githubScheduledWorkflowsByCompanyId?: Record<string, GitHubScheduledWorkflowConfig[]>;
+  /** Company id to the files sync that keeps common files of the template's repositories in step. */
+  githubFilesSyncByCompanyId?: Record<string, GitHubFilesSyncConfig>;
   /** Company id to the pull request comment commands that dispatch a workflow, such as /sonar. */
   githubCommentWorkflowsByCompanyId?: Record<string, GitHubCommentWorkflowConfig[]>;
   githubTokenRefs?: GitHubTokenRefs;
@@ -1825,6 +1837,56 @@ function normalizeGitHubScheduledWorkflowsByCompanyId(value: unknown): Record<st
 
 const GITHUB_SCHEDULED_WORKFLOWS_STATE_KEY = 'paperclip-github-plugin-scheduled-workflows';
 
+/** A config with a bad entry keeps the other companies' files sync. */
+function normalizeGitHubFilesSyncByCompanyId(value: unknown): Record<string, GitHubFilesSyncConfig> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+  const entries: Array<[string, GitHubFilesSyncConfig]> = [];
+  for (const [rawCompanyId, entry] of Object.entries(value)) {
+    const companyId = normalizeCompanyId(rawCompanyId);
+    if (!companyId) {
+      continue;
+    }
+    try {
+      const config = normalizeGitHubFilesSyncConfig(entry, `githubFilesSyncByCompanyId.${companyId}`);
+      if (config) {
+        entries.push([companyId, config]);
+      }
+    } catch (error) {
+      pluginRuntimeContext?.logger.warn('The files sync config is invalid and is ignored.', { companyId, error: getErrorMessage(error) });
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Hourly: syncs the template's common files when the template moved, and once a day to catch drift. */
+async function runGitHubFilesSyncJob(ctx: PluginSetupContext, now: Date = new Date()): Promise<void> {
+  for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
+    const config = (await getResolvedConfig(ctx, companyId)).githubFilesSyncByCompanyId?.[companyId];
+    if (!config) {
+      continue;
+    }
+    const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_FILES_SYNC_STATE_KEY };
+    const stored = await ctx.state.get(scope);
+    const state = isPlainRecord(stored)
+      ? { templateSha: typeof stored.templateSha === 'string' ? stored.templateSha : undefined, day: typeof stored.day === 'string' ? stored.day : undefined }
+      : {};
+    try {
+      const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_files_sync' }) as unknown as GitHubFilesSyncOctokit;
+      const template = await readGitHubFilesSyncTemplate(config, octokit);
+      if (!isGitHubFilesSyncDue(config, state, template.sha, now)) {
+        continue;
+      }
+      // Remembered first, so a failing run is not repeated every hour; the next template change or day runs again.
+      await ctx.state.set(scope, { templateSha: template.sha, day: now.toISOString().slice(0, 10) });
+      await runGitHubFilesSync(config, template, octokit, ctx.logger);
+    } catch (error) {
+      ctx.logger.warn('Files sync failed.', { companyId, error: getErrorMessage(error) });
+    }
+  }
+}
+
 /** Hourly: runs each scheduled workflow once a UTC day, at or after its hour. */
 async function runGitHubScheduledWorkflows(ctx: PluginSetupContext, now: Date = new Date()): Promise<void> {
   const day = now.toISOString().slice(0, 10);
@@ -2711,6 +2773,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubIssueFieldsByCompanyId = normalizeGitHubIssueFieldSyncByCompanyId(record.githubIssueFieldsByCompanyId);
   const githubReviewAutomationByCompanyId = normalizeGitHubReviewAutomationByCompanyId(record.githubReviewAutomationByCompanyId);
   const githubScheduledWorkflowsByCompanyId = normalizeGitHubScheduledWorkflowsByCompanyId(record.githubScheduledWorkflowsByCompanyId);
+  const githubFilesSyncByCompanyId = normalizeGitHubFilesSyncByCompanyId(record.githubFilesSyncByCompanyId);
   const githubCommentWorkflowsByCompanyId = normalizeGitHubCommentWorkflowsByCompanyId(record.githubCommentWorkflowsByCompanyId);
   const sandboxRunnerTokenRefs = normalizeGitHubTokenRefs(record.sandboxRunnerTokenRefs);
   const githubReadTokenRepositoriesByCompanyId = normalizeGitHubReadTokenRepositoriesByCompanyId(record.githubReadTokenRepositoriesByCompanyId);
@@ -2731,6 +2794,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubIssueFieldsByCompanyId ? { githubIssueFieldsByCompanyId } : {}),
     ...(githubReviewAutomationByCompanyId ? { githubReviewAutomationByCompanyId } : {}),
     ...(githubScheduledWorkflowsByCompanyId ? { githubScheduledWorkflowsByCompanyId } : {}),
+    ...(githubFilesSyncByCompanyId ? { githubFilesSyncByCompanyId } : {}),
     ...(githubCommentWorkflowsByCompanyId ? { githubCommentWorkflowsByCompanyId } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
@@ -7109,6 +7173,7 @@ const plugin = definePlugin({
     ctx.jobs.register(GITHUB_WAKE_RECONCILE_JOB_KEY, () => reconcileGitHubWakes(ctx));
     ctx.jobs.register(GITHUB_BACKLOG_JOB_KEY, () => runGitHubBacklog(ctx));
     ctx.jobs.register(GITHUB_SCHEDULED_WORKFLOWS_JOB_KEY, () => runGitHubScheduledWorkflows(ctx));
+    ctx.jobs.register(GITHUB_FILES_SYNC_JOB_KEY, () => runGitHubFilesSyncJob(ctx));
   },
   async onShutdown() {
     pluginRuntimeContext = null;

@@ -75,6 +75,7 @@ test('normalizeGitHubEventRoutes applies defaults and rejects invalid routes', (
     requiredLabels: [],
     excludedLabels: [],
     excludedAuthors: [],
+    excludedHeadPrefixes: [],
     requireMention: true,
     authorTrust: 'any',
     handoffLabels: [],
@@ -325,6 +326,20 @@ test('CI completion events, finish detection and dedupe keys', () => {
     'several CI suites finishing on one commit wake once'
   );
   assert.equal(matchGitHubEventRoutes([route], subject).length, 1);
+});
+
+test('excludedHeadPrefixes keeps a route off pull requests from those branches, such as the App\'s sync pull requests', () => {
+  const [route] = normalizeGitHubEventRoutes([
+    { id: 'ai-review-own', event: 'ci_completed', agentId: 'reviewer', ownPullRequestsOnly: true, excludedHeadPrefixes: ['sync-files-'] }
+  ]);
+  const context = { appSlug: 'cliponaut' };
+  const ci = (ref: string) => ({
+    ...describeGitHubEvent('pull_request', pullRequestPayload({ action: 'completed', sender: { login: 'github-actions[bot]' } },
+      { user: { login: 'cliponaut[bot]', type: 'Bot' }, head: { sha: 'abc', ref } }))!,
+    event: 'ci_completed' as const
+  });
+  assert.equal(explainGitHubRouteMismatch(route, ci('cliponaut/issue-12'), context), undefined);
+  assert.equal(explainGitHubRouteMismatch(route, ci('sync-files-5.0.x'), context), 'excluded_head');
 });
 
 test('ownPullRequestsOnly routes wake only for pull requests the App opened', () => {

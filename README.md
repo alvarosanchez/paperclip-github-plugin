@@ -82,6 +82,7 @@ In **GitHub App events**:
 | `includeDrafts`, `includeBotAuthors` | Draft pull requests and bot-authored items are skipped unless set to `true`. |
 | `skipPrivateRepositories` | `true` skips items in private repositories (from the event's `repository.private`; the backlog searches with `is:public`), for agents that read repositories through anonymous public clones. Defaults to `false`. |
 | `requiredLabels`, `excludedLabels`, `excludedAuthors` | Case-insensitive filters. |
+| `excludedHeadPrefixes` | Pull requests whose head branch starts with one of these never wake the route, such as the files sync's `sync-files-` branches on an `ownPullRequestsOnly` route. |
 | `requireMention` | Comment and review events wake only when the text mentions `@<app slug>` and its author has write access to the repository; other mentions are ignored without a reply. Defaults to `true`. |
 | `authorTrust` | `maintainer` or `external` wakes only for issues and pull requests whose author is one. A maintainer is the repository owner, an organization member or a collaborator, from GitHub's `author_association`; everyone else is external. Defaults to `any`. Organization members who keep their membership private can show as external. |
 | `handoffLabels` | `issues` and `pull_request` routes: wake when one of these labels is added, which makes `labeled` the default action. The App's own labels wake these routes, so one agent can hand work to the next; anyone else must have write access, and a repository workflow (`github-actions[bot]`) counts as having it. |
@@ -173,6 +174,16 @@ The worker needs `python3` 3.11 or later. The App needs *Checks* read and write,
   "<company id>": [
     { "command": "/sonar", "workflow": "sonar-pr.yml", "repositories": ["micronaut-projects/*"], "mode": "enforce" }
   ]
+}
+```
+
+### Files sync
+
+`githubFilesSyncByCompanyId` replaces a template's files-sync workflow, a nightly matrix of one Actions job per repository. What to sync stays in the template, in `manifestPath` (default `.github/files-sync.json`): the repositories, a workflows directory copied without its `exclude` list (as `rsync -F` did), single `files` (skipped where the target has `<file>.lock`), `mirror` directories copied with deletion (a target file with a `.lock` beside it is left alone), paths to `remove`, and the pull request's branch prefix, commit message, title, body and labels. When the template's default branch moves, and once a day at `hourUtc`, the `files.sync` job compares Git blob SHAs and modes through the API, without a clone, and for each repository whose default branch differs commits the changes on `<branchPrefix><branch>` (reset onto the current head each time) and opens or updates its pull request. A sync pull request with nothing left to change is closed. Shadow mode, the default, only logs. The App needs Contents, Pull requests and Workflows write.
+
+```json
+{
+  "<company id>": { "templateRepository": "micronaut-projects/micronaut-project-template", "hourUtc": 0, "mode": "enforce" }
 }
 ```
 
