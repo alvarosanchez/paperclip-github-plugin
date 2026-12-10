@@ -87,13 +87,12 @@ test('a mode change alone is a change', () => {
     .map((change) => [change.path, change.source?.mode]), [['.github/renovate.json', '100644'], ['gradlew', '100755'], ['MAINTAINING.md', '100644']]);
 });
 
-test('a run is due when the template moved or once a day at its hour', () => {
-  const config = normalizeGitHubFilesSyncConfig({ templateRepository: 'o/t', hourUtc: 0 })!;
-  const now = new Date('2026-12-10T08:00:00Z');
-  assert.ok(isGitHubFilesSyncDue(config, {}, 'a', now));
-  assert.ok(isGitHubFilesSyncDue(config, { templateSha: 'a', day: '2026-12-09' }, 'a', now));
-  assert.ok(!isGitHubFilesSyncDue(config, { templateSha: 'a', day: '2026-12-10' }, 'a', now));
-  assert.ok(isGitHubFilesSyncDue(config, { templateSha: 'a', day: '2026-12-10' }, 'b', now));
+test('a run is due once a UTC day at or after its hour, not when the template moves', () => {
+  const config = normalizeGitHubFilesSyncConfig({ templateRepository: 'o/t', hourUtc: 9 })!;
+  assert.ok(isGitHubFilesSyncDue(config, {}, new Date('2026-12-10T09:37:00Z')));
+  assert.ok(!isGitHubFilesSyncDue(config, {}, new Date('2026-12-10T08:37:00Z')));
+  assert.ok(isGitHubFilesSyncDue(config, { day: '2026-12-09' }, new Date('2026-12-10T10:37:00Z')));
+  assert.ok(!isGitHubFilesSyncDue(config, { day: '2026-12-10' }, new Date('2026-12-10T23:37:00Z')));
 });
 
 function fakeOctokit(targetTree: Record<string, string>, open?: { number: number; headSha: string; tree: Record<string, string> }) {

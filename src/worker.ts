@@ -1860,7 +1860,7 @@ function normalizeGitHubFilesSyncByCompanyId(value: unknown): Record<string, Git
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
-/** Hourly: syncs the template's common files when the template moved, and once a day to catch drift. */
+/** Hourly: syncs the template's common files once a UTC day, at or after the configured hour. */
 async function runGitHubFilesSyncJob(ctx: PluginSetupContext, now: Date = new Date()): Promise<void> {
   for (const companyId of await listWebhookCandidateCompanyIds(ctx)) {
     const config = (await getResolvedConfig(ctx, companyId)).githubFilesSyncByCompanyId?.[companyId];
@@ -1870,16 +1870,16 @@ async function runGitHubFilesSyncJob(ctx: PluginSetupContext, now: Date = new Da
     const scope = { scopeKind: 'company' as const, scopeId: companyId, stateKey: GITHUB_FILES_SYNC_STATE_KEY };
     const stored = await ctx.state.get(scope);
     const state = isPlainRecord(stored)
-      ? { templateSha: typeof stored.templateSha === 'string' ? stored.templateSha : undefined, day: typeof stored.day === 'string' ? stored.day : undefined }
+      ? { day: typeof stored.day === 'string' ? stored.day : undefined }
       : {};
     try {
-      const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_files_sync' }) as unknown as GitHubFilesSyncOctokit;
-      const template = await readGitHubFilesSyncTemplate(config, octokit);
-      if (!isGitHubFilesSyncDue(config, state, template.sha, now)) {
+      if (!isGitHubFilesSyncDue(config, state, now)) {
         continue;
       }
-      // Remembered first, so a failing run is not repeated every hour; the next template change or day runs again.
-      await ctx.state.set(scope, { templateSha: template.sha, day: now.toISOString().slice(0, 10) });
+      // Remembered first, so a failing run is not repeated every hour; the next day runs again.
+      await ctx.state.set(scope, { day: now.toISOString().slice(0, 10) });
+      const octokit = await createGitHubToolOctokit(ctx, companyId, { toolName: 'github_files_sync' }) as unknown as GitHubFilesSyncOctokit;
+      const template = await readGitHubFilesSyncTemplate(config, octokit);
       await runGitHubFilesSync(config, template, octokit, ctx.logger);
     } catch (error) {
       ctx.logger.warn('Files sync failed.', { companyId, error: getErrorMessage(error) });

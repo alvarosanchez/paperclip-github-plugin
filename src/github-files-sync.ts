@@ -388,16 +388,11 @@ export async function syncGitHubRepositoryFiles(
   }
 }
 
-/** Whether a run is due: the template moved since the last run, or the daily hour came on a new UTC day. */
-export function isGitHubFilesSyncDue(
-  config: GitHubFilesSyncConfig,
-  state: { templateSha?: string; day?: string },
-  templateSha: string,
-  now: Date
-): boolean {
-  if (state.templateSha !== templateSha) {
-    return true;
-  }
+/**
+ * Whether a run is due: once a UTC day, at or after its hour. Template changes wait for it, so a day's template merges
+ * reach each repository as one push to its sync pull request, and one CI run, rather than one each.
+ */
+export function isGitHubFilesSyncDue(config: GitHubFilesSyncConfig, state: { day?: string }, now: Date): boolean {
   return now.getUTCHours() >= config.hourUtc && state.day !== now.toISOString().slice(0, 10);
 }
 
