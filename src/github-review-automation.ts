@@ -58,7 +58,9 @@ export const GITHUB_REVIEW_CHECK_NAMES: Record<'event' | 'review', string> = {
 /** Labels whose change re-classifies a pull request, as the risk-tier workflow filters them. */
 const RECLASSIFYING_LABEL_PREFIXES = ['risk-tier: ', 'ai-use: '];
 const RECLASSIFYING_LABELS = new Set(['type: breaking', 'type: merge-up']);
-const PULL_REQUEST_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'edited', 'labeled', 'unlabeled', 'ready_for_review']);
+const PULL_REQUEST_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'edited', 'labeled', 'unlabeled', 'ready_for_review', 'review_requested']);
+/** Actions that only the review policy reads: it takes back review requests made before a pull request is ready. */
+const REVIEW_ONLY_PULL_REQUEST_ACTIONS = new Set(['review_requested']);
 const REVIEW_ACTIONS = new Set(['submitted', 'dismissed']);
 const ISSUE_ACTIONS = new Set(['opened', 'edited']);
 const ALL_COMMANDS: GitHubReviewAutomationCommand[] = ['event', 'review', 'issue', 'automerge'];
@@ -186,8 +188,8 @@ export function describeGitHubReviewWork(
     }
     const labelName = isRecord(payload.label) ? asString(payload.label.name)?.toLowerCase() : undefined;
     const labelEvent = action === 'labeled' || action === 'unlabeled';
-    const reclassifies = !labelEvent || (labelName !== undefined
-      && (RECLASSIFYING_LABEL_PREFIXES.some((prefix) => labelName.startsWith(prefix)) || RECLASSIFYING_LABELS.has(labelName)));
+    const reclassifies = !REVIEW_ONLY_PULL_REQUEST_ACTIONS.has(action) && (!labelEvent || (labelName !== undefined
+      && (RECLASSIFYING_LABEL_PREFIXES.some((prefix) => labelName.startsWith(prefix)) || RECLASSIFYING_LABELS.has(labelName))));
     // The script's own label changes come back as label events; the review policy reads labels, so
     // it runs on every label change, and the classification only on the ones that change it.
     const jobs: GitHubReviewJob[] = [];

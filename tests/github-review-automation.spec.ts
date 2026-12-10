@@ -58,6 +58,9 @@ test('pull request events run the classification and the review policy, as the w
     assert.deepEqual(work?.jobs.map((job) => job.command), ['event', 'review'], name);
   }
 
+  const requested = describeGitHubReviewWork(config, 'pull_request', { action: 'review_requested', repository, pull_request: pullRequest }, 'cliponaut');
+  assert.deepEqual(requested?.jobs.map((job) => job.command), ['review']);
+
   assert.equal(describeGitHubReviewWork(config, 'pull_request', { action: 'closed', repository, pull_request: pullRequest }, 'cliponaut'), undefined);
   assert.equal(describeGitHubReviewWork(config, 'pull_request', {
     action: 'opened', repository: { full_name: 'other/repo' }, pull_request: pullRequest
