@@ -677,7 +677,9 @@ export function explainGitHubRouteMismatch(
   if (route.issuesOnly && subject.kind !== 'issue') return 'not_issue';
   if (route.ownPullRequestsOnly) {
     if (subject.kind !== 'pull_request' || !isAppLogin(subject.authorLogin, context.appSlug)) return 'not_own_pull_request';
-  } else if (subject.authorIsBot && !route.includeBotAuthors && !COMMENT_EVENTS.has(subject.event)) {
+  } else if (subject.authorIsBot && !route.includeBotAuthors) {
+    // Also on comment routes: a comment on a bot's issue or pull request (Renovate, Dependabot, any
+    // App) never wakes an agent, so no bot's work is reviewed or triaged unless a route opts in.
     return 'bot_author';
   }
   if (route.draftsOnly) {

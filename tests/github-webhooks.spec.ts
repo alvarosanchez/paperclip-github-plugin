@@ -122,6 +122,28 @@ test('pull request routes skip drafts, bot authors, label filters and the App it
   assert.equal(mismatch(pullRequestPayload({ repository: { full_name: 'other/repo' } })), 'repository');
 });
 
+test('comment routes skip items a bot opened, even on a mention by a maintainer', () => {
+  const [ask] = normalizeGitHubEventRoutes([{ id: 'ask', event: 'issue_comment', agentId: 'reviewer', followUp: true, pullRequestsOnly: true }]);
+  const [optIn] = normalizeGitHubEventRoutes([{ id: 'ask-bots', event: 'issue_comment', agentId: 'reviewer', followUp: true, pullRequestsOnly: true, includeBotAuthors: true }]);
+  const [own] = normalizeGitHubEventRoutes([{ id: 'fix', event: 'issue_comment', agentId: 'engineer', requireMention: false, ownPullRequestsOnly: true }]);
+  const comment = (author: { login: string; type?: string }) => describeGitHubEvent('issue_comment', {
+    action: 'created',
+    repository: { full_name: 'micronaut-projects/micronaut-core' },
+    sender: { login: 'maintainer' },
+    issue: { number: 7, title: 'Update dependency', user: author, labels: [], pull_request: { url: 'x' } },
+    comment: { body: '@cliponaut please review', user: { login: 'maintainer' } }
+  })!;
+  const writer = { appSlug: 'cliponaut', commenterCanWrite: true };
+  // Any account GitHub marks as a bot, including ones no route lists.
+  for (const login of ['renovate[bot]', 'dependabot[bot]', 'some-future-app[bot]']) {
+    assert.equal(explainGitHubRouteMismatch(ask, comment({ login, type: 'Bot' }), writer), 'bot_author');
+  }
+  assert.equal(explainGitHubRouteMismatch(optIn, comment({ login: 'renovate[bot]', type: 'Bot' }), writer), undefined);
+  assert.equal(explainGitHubRouteMismatch(ask, comment({ login: 'graemerocher', type: 'User' }), writer), undefined);
+  // The App's own pull requests still reach the agent that follows up on them.
+  assert.equal(explainGitHubRouteMismatch(own, comment({ login: 'cliponaut[bot]', type: 'Bot' }), writer), undefined);
+});
+
 test('comment routes wake only on a mention of the App by someone else with write access', () => {
   const routes = normalizeGitHubEventRoutes([{ id: 'ask', event: 'issue_comment', agentId: 'agent-1' }]);
   const comment = (body: string, login = 'maintainer') => describeGitHubEvent('issue_comment', {
