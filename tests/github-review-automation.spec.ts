@@ -120,6 +120,11 @@ test('the outcome comes from the result file, else from the exit code and the ::
   const shadow = shadowGitHubReviewOutcome({ conclusion: 'failure', title: 'Missing reviews', summary: 'x' });
   assert.equal(shadow.conclusion, 'neutral');
   assert.match(shadow.title, /^Shadow, would fail: Missing reviews/);
+
+  const waiting = readGitHubReviewOutcome('review', 1, JSON.stringify({ conclusion: 'pending', title: 'Review policy not met yet: waiting', summary: 'S' }), '', '');
+  assert.equal(waiting.conclusion, 'pending');
+  assert.equal(shadowGitHubReviewOutcome(waiting).conclusion, 'neutral');
+  assert.match(shadowGitHubReviewOutcome(waiting).title, /^Shadow, would wait: /);
 });
 
 test('shadow mode never changes labels or asks for reviewers', () => {
@@ -292,6 +297,30 @@ test('a job reads the pinned script, the live rules and the base branch files, k
   assert.equal(checks[0].status, 'completed');
   assert.equal(checks[0].conclusion, 'neutral');
   assert.ok(reads.includes(`${template}@${SHA}:.github/scripts/risk-tier.py`));
+});
+
+test('an unmet review policy leaves the check in progress instead of failing it', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const { octokit, checks } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] });
+  const outcome = await runGitHubReviewJob(config, { command: 'review', repository: repository.full_name, number: 5 }, {
+    octokit,
+    token: 'token',
+    appLogin: 'cliponaut[bot]',
+    logger: { info() {}, warn() {} },
+    loadState: async () => ({}),
+    saveState: async () => {},
+    run: async () => ({ outcome: { conclusion: 'pending', title: 'Review policy not met yet: waiting for the AI reviewer', summary: 's' }, exitCode: 1, state: {}, stdout: '', stderr: '' })
+  });
+  assert.equal(outcome?.conclusion, 'pending');
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].status, 'in_progress');
+  assert.equal(checks[0].conclusion, undefined);
+  assert.equal(checks[0].completed_at, undefined);
+  assert.equal((checks[0].output as Record<string, unknown>).title, 'Review policy not met yet: waiting for the AI reviewer');
 });
 
 test('a run that a GitHub rate limit stopped posts no check and asks to run again after the reset', async () => {

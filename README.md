@@ -133,7 +133,7 @@ The App needs *Issues* read and write and the *Issues* and *Pull requests* event
 
 ### Review automation
 
-`githubReviewAutomationByCompanyId` runs the review checks of the Micronaut project template from the App instead of from GitHub Actions. The template's `.github/scripts/risk-tier.py` stays the one source of the logic: the worker runs it with `python3` on webhook events and posts what it returns as the App's own check runs, `risk-tier` and `review-policy`.
+`githubReviewAutomationByCompanyId` runs the review checks of the Micronaut project template from the App instead of from GitHub Actions. The template's `.github/scripts/risk-tier.py` stays the one source of the logic: the worker runs it with `python3` on webhook events and posts what it returns as the App's own check runs, `risk-tier` and `review-policy`. When the script answers `pending` (an unmet review policy), the check is left in progress instead of completed, so it blocks the merge as a required check without showing as failed; agents' CI state ignores the App's `review-policy` check.
 
 ```json
 {
