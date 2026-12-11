@@ -71,6 +71,7 @@ Read these before changing behavior:
 - Keep package-specific dependencies in the root `package.json`.
 - Do not edit `dist/` by hand; rebuild through the package scripts.
 - Keep GitHub Actions workflows focused on CI and publish automation for this package.
+- Do not bump `version` or create GitHub releases: merging to `main` releases the next patch automatically. Set `nextVersion` in `package.json` only when the change should ship as a new minor or major (see README "Release process").
 
 ## Verification
 

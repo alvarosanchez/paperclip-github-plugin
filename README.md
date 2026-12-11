@@ -299,8 +299,10 @@ pnpm build
 
 ## Release process
 
-- Publishing a GitHub Release runs `.github/workflows/release.yml`.
-- The version comes from the release tag (`1.2.3` or `v1.2.3`), is stamped into the package and the built manifest, and is committed back to `package.json` on the target branch after publishing.
+- Every push to `main` that changes the package runs `.github/workflows/release.yml`, which typechecks, tests, builds, publishes to npm, commits the version to `package.json`, tags `v<version>` and creates the GitHub release. Changes only to `docs/`, `tests/`, `.github/`, `AGENTS.md`, `SPEC.md` or Renovate settings do not release.
+- The release is the next patch by default. To release a new minor or major instead, set `nextVersion` in `package.json` in the pull request (for example `"nextVersion": "0.53.0"`); after that release the workflow sets it to the following patch again.
+- A manual run of the workflow (**Actions → Release → Run workflow**) releases now, optionally with a given `version`.
+- Do not create GitHub releases or bump `version` by hand.
 - The package is published with npm trusted publishing through GitHub Actions OIDC, so no `NPM_TOKEN` secret is needed.
 
 ## License
