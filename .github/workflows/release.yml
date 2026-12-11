@@ -1,30 +1,76 @@
 name: Release
 
+# Every push to main that touches the package publishes a release: the next patch by default,
+# or package.json `nextVersion` when a pull request set it (for a new minor or major).
+# A manual run can release a given version. See "Release process" in README.md.
+
 on:
-  release:
-    types:
-      - published
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'tests/**'
+      - '.github/**'
+      - 'AGENTS.md'
+      - 'SPEC.md'
+      - 'renovate.json'
+      - 'skills-lock.json'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 0.60.0. Leave empty for package.json nextVersion or the next patch.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  release:
+    if: github.event_name == 'workflow_dispatch' || github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
+    env:
+      RELEASE_BRANCH: main
 
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ env.RELEASE_BRANCH }}
+
+      - name: Skip stale pushes
+        id: should-release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          # Runs queue one at a time; a newer push releases everything this one would have.
+          if [ "$EVENT_NAME" = "push" ] && [ "$PUSH_SHA" != "$(git rev-parse HEAD)" ]; then
+            echo "Skipping $PUSH_SHA: $RELEASE_BRANCH has moved on to $(git rev-parse HEAD)."
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up pnpm
+        if: steps.should-release.outputs.value == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           standalone: true
           run_install: false
 
       - name: Set up Node.js
+        if: steps.should-release.outputs.value == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.21.0
@@ -32,68 +78,63 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
+        if: steps.should-release.outputs.value == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Derive release version from tag
+      - name: Work out the release version
         id: release_version
+        if: steps.should-release.outputs.value == 'true'
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${RELEASE_TAG#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag '$RELEASE_TAG' is not a valid semver tag."
+          git fetch --tags --force origin
+          node scripts/release-version.mjs "${REQUESTED_VERSION:-}"
+          VERSION="$(node -p "require('./package.json').version")"
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "Tag v$VERSION already exists." >&2
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "PLUGIN_VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - name: Stamp package version from tag
-        env:
-          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
-        run: npm pkg set version="$RELEASE_VERSION"
-
       - name: Typecheck
+        if: steps.should-release.outputs.value == 'true'
         run: pnpm typecheck
 
       - name: Test
+        if: steps.should-release.outputs.value == 'true'
         run: pnpm test
 
       - name: Build
-        env:
-          PLUGIN_VERSION: ${{ steps.release_version.outputs.version }}
+        if: steps.should-release.outputs.value == 'true'
         run: pnpm build
 
       - name: Publish to npm
-        env:
-          PLUGIN_VERSION: ${{ steps.release_version.outputs.version }}
+        if: steps.should-release.outputs.value == 'true'
         run: npm publish --access public --provenance
 
-      - name: Sync checked-in package version to release branch
-        env:
-          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
-          RELEASE_TARGET_BRANCH: ${{ github.event.release.target_commitish }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      - name: Commit version and tag the release
+        if: steps.should-release.outputs.value == 'true'
         run: |
           set -euo pipefail
-
-          TARGET_BRANCH="${RELEASE_TARGET_BRANCH:-$DEFAULT_BRANCH}"
-
-          if ! git ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
-            echo "Release target '$TARGET_BRANCH' is not a branch on origin; skipping package.json sync."
-            exit 0
-          fi
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin "$TARGET_BRANCH"
-          git switch --create "release-version-sync-$RELEASE_VERSION" "origin/$TARGET_BRANCH"
-          npm pkg set version="$RELEASE_VERSION"
-
-          if git diff --quiet -- package.json; then
-            echo "package.json already matches $RELEASE_VERSION on $TARGET_BRANCH."
-            exit 0
-          fi
-
           git add package.json
-          git commit -m "chore: sync package version to $RELEASE_VERSION"
-          git push origin HEAD:"$TARGET_BRANCH"
+          git commit -m "chore: release $PLUGIN_VERSION [skip ci]"
+          # main may have moved while this ran; the release commit only touches package.json.
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:$RELEASE_BRANCH"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            git pull --rebase origin "$RELEASE_BRANCH"
+          done
+          git tag -a "v$PLUGIN_VERSION" -m "v$PLUGIN_VERSION"
+          git push origin "refs/tags/v$PLUGIN_VERSION"
+
+      - name: Publish GitHub release
+        if: steps.should-release.outputs.value == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$PLUGIN_VERSION" --verify-tag --title "v$PLUGIN_VERSION" --generate-notes

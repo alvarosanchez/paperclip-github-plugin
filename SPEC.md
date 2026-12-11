@@ -79,4 +79,4 @@ Saving one company's settings MUST NOT change another company's.
 
 - The plugin id stays `paperclip-github-plugin`.
 - The manifest MUST declare only the capabilities the worker and UI use, and no strict host-version gate.
-- The published version comes from the GitHub release tag.
+- Every package change merged to `main` is released automatically: the next patch, or `package.json` `nextVersion` when set. The tag, GitHub release, npm version and `package.json` version MUST match.

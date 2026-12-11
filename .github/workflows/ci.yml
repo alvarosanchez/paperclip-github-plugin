@@ -1,10 +1,9 @@
 name: CI
 
 on:
+  # Pushes to main are verified by the release workflow, which typechecks, tests and builds
+  # before publishing.
   pull_request:
-  push:
-    branches:
-      - main
 
 jobs:
   verify:
