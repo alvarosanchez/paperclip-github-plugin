@@ -41,7 +41,7 @@
     "@octokit/plugin-retry": "^8.1.1",
     "@octokit/plugin-throttling": "^11.0.5",
     "@octokit/rest": "^22.0.1",
-    "@paperclipai/plugin-sdk": "^2026.831.1",
+    "@paperclipai/plugin-sdk": "^2026.1207.0",
     "react": "^19.3.1"
   },
   "devDependencies": {
