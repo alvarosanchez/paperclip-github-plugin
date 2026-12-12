@@ -176,8 +176,8 @@ importers:
         specifier: ^22.0.1
         version: 22.0.1
       '@paperclipai/plugin-sdk':
-        specifier: ^2026.831.1
-        version: 2026.1117.0(react@19.3.1)
+        specifier: ^2026.1207.0
+        version: 2026.1207.0(react@19.3.1)
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -432,8 +432,8 @@ packages:
   '@octokit/types@18.0.0':
     resolution: {integrity: sha512-l6bAF43PNxkJp6g+W4PjoUSSkxHomXw2nOum5CTftJz1NlV3vu93NImgOYtLf6CbBUb5j+fiuzW0PPQ5JTSvZA==}
 
-  '@paperclipai/plugin-sdk@2026.1117.0':
-    resolution: {integrity: sha512-Hje8Yd46Jv+VKRBzsMLGYX2XiJe4+6WqmGwhKaXX0W3Qhu5lopYsaPrxo2+e9TCLz/eCZW0bIPeR3UUf3JNfkg==}
+  '@paperclipai/plugin-sdk@2026.1207.0':
+    resolution: {integrity: sha512-Ys2gPq1qdSU0EUQADLpL5s7/dzl+gWpmGatp5AdCPcXFWy/IflPwIgK6k7nkMvSucRzJ+tqqsYi2yYoc9RSmCA==}
     engines: {node: '>=24.11.0'}
     hasBin: true
     peerDependencies:
@@ -442,8 +442,8 @@ packages:
       react:
         optional: true
 
-  '@paperclipai/shared@2026.1117.0':
-    resolution: {integrity: sha512-rBitokOBiqaQcT8ujdMoAnsqqydi1piqy56+ns6SGp+hUz1h3GgpTT+hszNvFjXvIrgB4VAwMHMrTlQ0XCaC2A==}
+  '@paperclipai/shared@2026.1207.0':
+    resolution: {integrity: sha512-seVJcUFE2+BCcNHnpKXZuz3sy6eHFirRmA2B0z6+cFauY4dgfpNLC+b4fUGWDYyvXVrhXj/O0oiXUt2+DYLdAg==}
     engines: {node: '>=24.11.0'}
 
   '@types/node@24.13.5':
@@ -792,14 +792,14 @@ snapshots:
     dependencies:
       '@octokit/openapi-types': 29.0.1
 
-  '@paperclipai/plugin-sdk@2026.1117.0(react@19.3.1)':
+  '@paperclipai/plugin-sdk@2026.1207.0(react@19.3.1)':
     dependencies:
-      '@paperclipai/shared': 2026.1117.0
+      '@paperclipai/shared': 2026.1207.0
       zod: 4.6.7
     optionalDependencies:
       react: 19.3.1
 
-  '@paperclipai/shared@2026.1117.0':
+  '@paperclipai/shared@2026.1207.0':
     dependencies:
       three: 0.185.1
       zod: 4.6.7
