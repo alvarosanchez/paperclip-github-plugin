@@ -9,6 +9,7 @@ import {
   buildGitHubReviewArguments,
   clearGitHubReviewFileCache,
   describeGitHubReviewWork,
+  collectGitHubReviewSweepTargets,
   GitHubReviewQueue,
   isGitHubSyncPullRequest,
   mergeGitHubSyncPullRequest,
@@ -20,7 +21,8 @@ import {
   runGitHubReviewScript,
   shadowGitHubReviewOutcome,
   type GitHubReviewOctokit,
-  type GitHubReviewRunInput
+  type GitHubReviewRunInput,
+  type GitHubReviewRunResult
 } from '../src/github-review-automation.ts';
 import { GitHubRateLimitPausedError } from '../src/github-rate-limit.ts';
 
@@ -210,6 +212,8 @@ function fakeOctokit(
   const graphqlCalls: Array<Record<string, unknown>> = [];
   const checks: Array<Record<string, unknown>> = [];
   const updates: Array<Record<string, unknown>> = [];
+  const statusPosts: Array<Record<string, unknown>> = [];
+  const comments: Array<{ action: string } & Record<string, unknown>> = [];
   const reads: string[] = [];
   const merges: Array<Record<string, unknown>> = [];
   const deletedRefs: string[] = [];
@@ -234,7 +238,15 @@ function fakeOctokit(
         }
       },
       git: { deleteRef: async ({ ref }) => { deletedRefs.push(ref); return {}; } },
-      issues: { get: async () => ({ data: { number: 9, state: 'open' } }) },
+      issues: {
+        get: async () => ({ data: { number: 9, state: 'open' } }),
+        createComment: async (params) => {
+          comments.push({ action: 'create', ...params });
+          return { data: { id: 77, html_url: 'https://github.com/c/77' } };
+        },
+        updateComment: async (params) => { comments.push({ action: 'update', ...params }); return {}; },
+        deleteComment: async (params) => { comments.push({ action: 'delete', ...params }); return {}; }
+      },
       repos: {
         getContent: async ({ owner, repo, path, ref }) => {
           const key = `${owner}/${repo}@${ref ?? 'default'}:${path}`;
@@ -252,7 +264,8 @@ function fakeOctokit(
           ]
         }),
         getBranchRules: async () => ({ data: ci.rules ?? [] }),
-        getCombinedStatusForRef: async () => ({ data: { statuses: ci.statuses ?? [] } })
+        getCombinedStatusForRef: async () => ({ data: { statuses: ci.statuses ?? [] } }),
+        createCommitStatus: async (params) => { statusPosts.push(params as unknown as Record<string, unknown>); return {}; }
       },
       checks: {
         listForRef: async (params) => ({
@@ -263,8 +276,113 @@ function fakeOctokit(
       }
     }
   };
-  return { octokit, checks, updates, reads, merges, deletedRefs, graphqlCalls };
+  return { octokit, checks, updates, statusPosts, comments, reads, merges, deletedRefs, graphqlCalls };
 }
+
+function reviewDeps(octokit: GitHubReviewOctokit, outcome: Record<string, unknown>, saved: Record<string, Record<string, string>> = {}, state?: Record<string, string>) {
+  return {
+    octokit,
+    token: 'token',
+    appLogin: 'cliponaut[bot]',
+    logger: { info() {}, warn() {} },
+    loadState: async () => state,
+    saveState: async (key: string, value: Record<string, string>) => { saved[key] = value; },
+    run: async () => ({ outcome: outcome as unknown as GitHubReviewRunResult['outcome'], exitCode: 0, stdout: '', stderr: '' })
+  };
+}
+
+test('the review policy can be reported as a commit status, with a comment where the script asks for one', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const files = {
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  };
+  const pull = { number: 5, state: 'open', html_url: 'https://github.com/pr/5', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] };
+  const statusConfig = { ...config, reviewReport: 'status' as const };
+  const own = { slug: 'cliponaut' };
+  const fake = fakeOctokit(files, pull, {
+    runs: [
+      { id: 1, name: 'review-policy', status: 'in_progress', app: own },
+      { id: 2, name: 'review-policy', status: 'in_progress', app: { slug: 'github-actions' } }
+    ]
+  });
+  const saved: Record<string, Record<string, string>> = {};
+  await runGitHubReviewJob(statusConfig, { command: 'review', repository: repository.full_name, number: 5 }, reviewDeps(fake.octokit, {
+    conclusion: 'pending',
+    title: 'Review policy not met yet: T1 needs one approval from a maintainer',
+    summary: 's',
+    description: 'T1 needs one approval from a maintainer',
+    comment: 'The review declaration says T0, but this pull request is T1.'
+  }, saved));
+  assert.equal(fake.checks.length, 0);
+  assert.equal(fake.statusPosts.length, 1);
+  assert.equal(fake.statusPosts[0].context, 'required-reviews');
+  assert.equal(fake.statusPosts[0].state, 'pending');
+  assert.equal(fake.statusPosts[0].description, 'T1 needs one approval from a maintainer');
+  assert.equal(fake.statusPosts[0].target_url, 'https://github.com/c/77');
+  assert.equal(fake.comments.length, 1);
+  assert.equal(fake.comments[0].action, 'create');
+  assert.ok(String(fake.comments[0].body).startsWith('<!-- cliponaut:review-policy -->'));
+  assert.deepEqual(fake.updates.map((update) => [update.check_run_id, update.conclusion]), [[1, 'neutral']]);
+  const kept = saved['micronaut-projects/micronaut-core#5'];
+  assert.equal(JSON.parse(kept['review-comment.json']).id, 77);
+
+  // The same comment and status are not posted again; a comment the script no longer wants is deleted.
+  const again = fakeOctokit(files, pull, {
+    statuses: [{ context: 'required-reviews', state: 'success', description: 'Reviews done', target_url: 'https://github.com/pr/5' }]
+  });
+  const savedAgain: Record<string, Record<string, string>> = {};
+  await runGitHubReviewJob(statusConfig, { command: 'review', repository: repository.full_name, number: 5 }, reviewDeps(again.octokit, {
+    conclusion: 'success', title: 'Review policy met', summary: 's', description: 'Reviews done', comment: null
+  }, savedAgain, kept));
+  assert.deepEqual(again.comments.map((comment) => [comment.action, comment.comment_id]), [['delete', 77]]);
+  assert.equal(again.statusPosts.length, 0);
+  assert.equal(savedAgain['micronaut-projects/micronaut-core#5']['review-comment.json'], undefined);
+});
+
+test('in both mode the review policy is posted as the check and the status', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const fake = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] });
+  await runGitHubReviewJob({ ...config, reviewReport: 'both' }, { command: 'review', repository: repository.full_name, number: 5 },
+    reviewDeps(fake.octokit, { conclusion: 'success', title: 'Review policy met', summary: 's' }));
+  assert.equal(fake.checks.length, 1);
+  assert.equal(fake.statusPosts.length, 1);
+  assert.equal(fake.statusPosts[0].state, 'success');
+  assert.equal(fake.statusPosts[0].description, 'Review policy met');
+  assert.equal(fake.comments.length, 0);
+});
+
+test('the sweep lists the open pull requests of the covered repositories, page by page', async () => {
+  const queries: string[] = [];
+  const page1 = Array.from({ length: 100 }, (_, index) => ({ number: index + 1, repository_url: 'https://api.github.com/repos/micronaut-projects/micronaut-core' }));
+  const targets = await collectGitHubReviewSweepTargets({ ...config, repositories: ['micronaut-projects/micronaut-core'] }, async (query, page) => {
+    queries.push(`${query}|${page}`);
+    return page === 1 ? page1 : [
+      { number: 101, repository_url: 'https://api.github.com/repos/micronaut-projects/micronaut-core' },
+      { number: 7, repository_url: 'https://api.github.com/repos/micronaut-projects/micronaut-data' }
+    ];
+  });
+  assert.deepEqual(queries, ['is:pr is:open archived:false user:micronaut-projects is:public|1', 'is:pr is:open archived:false user:micronaut-projects is:public|2']);
+  assert.equal(targets.length, 101);
+  assert.ok(targets.every((target) => target.repository === 'micronaut-projects/micronaut-core'));
+});
+
+test('the outcome carries the status line and the comment the review command asks for', () => {
+  const outcome = readGitHubReviewOutcome('review', 1, JSON.stringify({ conclusion: 'pending', title: 'T', summary: 'S', description: 'D', comment: null }), '', '');
+  assert.equal(outcome.description, 'D');
+  assert.equal(outcome.comment, null);
+  assert.equal('comment' in readGitHubReviewOutcome('review', 0, JSON.stringify({ conclusion: 'success', title: 'T', summary: 'S' }), '', ''), false);
+});
+
+test('the App\'s own review status does not run the policy again', () => {
+  assert.equal(describeGitHubReviewWork({ ...config, mode: 'enforce' }, 'status',
+    { repository, sha: 'head', state: 'success', context: 'required-reviews' }, 'cliponaut'), undefined);
+});
 
 test('the classification posts no check and retires the App\'s open or failed risk-tier runs on the head', async () => {
   clearGitHubReviewFileCache();

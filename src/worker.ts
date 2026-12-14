@@ -57,8 +57,10 @@ import { verifyGitHubWebhookSignature } from './github-webhook-signature.ts';
 import {
   describeGitHubReviewWork,
   GITHUB_REVIEW_CHECK_NAMES,
+  GITHUB_REVIEW_STATUS_CONTEXT,
   GitHubReviewQueue,
   normalizeGitHubReviewAutomationConfig,
+  collectGitHubReviewSweepTargets,
   resolveGitHubReviewHeadPullRequests,
   runGitHubReviewJob,
   type GitHubReviewAutomationConfig,
@@ -2285,17 +2287,80 @@ async function runGitHubDeferredReviewJobs(ctx: PluginSetupContext, now = Date.n
       }
       return withPayloads;
     });
-    if (!reviewAutomation || due.length === 0) {
+    if (!reviewAutomation) {
       continue;
     }
-    ctx.logger.info('Review automation runs deferred jobs again.', { companyId, count: due.length });
     const company: GitHubWebhookCompany = {
       companyId,
       routes: [],
       reviewAutomation,
       ...(config.githubAppsByCompanyId?.[companyId]?.slug ? { appSlug: config.githubAppsByCompanyId[companyId].slug } : {})
     };
-    due.forEach((job) => enqueueGitHubReviewJob(ctx, company, job));
+    if (due.length > 0) {
+      ctx.logger.info('Review automation runs deferred jobs again.', { companyId, count: due.length });
+      due.forEach((job) => enqueueGitHubReviewJob(ctx, company, job));
+    }
+    try {
+      await runGitHubReviewStatusSweep(ctx, company);
+    } catch (error) {
+      ctx.logger.warn('Review automation could not sweep open pull requests.', { companyId, error: getErrorMessage(error) });
+    }
+  }
+}
+
+const GITHUB_REVIEW_SWEEP_STATE_KEY = 'paperclip-github-plugin-review-status-sweep';
+/** Review runs queued per run of the job, so a sweep spends the rate limit gradually. */
+const GITHUB_REVIEW_SWEEP_BATCH = 25;
+
+interface GitHubReviewSweepState {
+  /** The report the sweep was done for: a new one sweeps again. */
+  report?: string;
+  pending: Array<{ repository: string; number: number }>;
+}
+
+/**
+ * When the review policy starts being reported as a commit status, open pull requests that get no
+ * new event would carry no status, and a ruleset that requires it would block them. So the first
+ * run for a new report lists every open pull request the automation covers and runs the review
+ * policy on them, a batch per run of the deferred job.
+ */
+export async function runGitHubReviewStatusSweep(ctx: PluginSetupContext, company: GitHubWebhookCompany): Promise<void> {
+  const config = company.reviewAutomation!;
+  if (config.reviewReport === 'check') {
+    return;
+  }
+  const scope = { scopeKind: 'company' as const, scopeId: company.companyId, stateKey: GITHUB_REVIEW_SWEEP_STATE_KEY };
+  const stored = await ctx.state.get(scope);
+  const state: GitHubReviewSweepState = isPlainRecord(stored) && Array.isArray(stored.pending)
+    ? { ...(typeof stored.report === 'string' ? { report: stored.report } : {}), pending: stored.pending as GitHubReviewSweepState['pending'] }
+    : { pending: [] };
+  if (state.report !== config.reviewReport) {
+    const octokit = await createGitHubToolOctokit(ctx, company.companyId, { toolName: 'github_review_automation' });
+    const found = await collectGitHubReviewSweepTargets(config, async (q, page) => {
+      const { data } = await octokit.rest.search.issuesAndPullRequests({
+        q,
+        sort: 'created',
+        order: 'desc',
+        per_page: 100,
+        page,
+        headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+      });
+      return (data.items ?? []) as unknown as Record<string, unknown>[];
+    });
+    state.report = config.reviewReport;
+    state.pending = found;
+    ctx.logger.info('Review automation sweeps open pull requests for the review status.', { companyId: company.companyId, count: state.pending.length });
+  }
+  if (state.pending.length === 0) {
+    if (state.report !== (isPlainRecord(stored) ? stored.report : undefined)) {
+      await ctx.state.set(scope, state);
+    }
+    return;
+  }
+  const batch = state.pending.slice(0, GITHUB_REVIEW_SWEEP_BATCH);
+  await ctx.state.set(scope, { report: state.report, pending: state.pending.slice(batch.length) });
+  for (const job of batch) {
+    enqueueGitHubReviewJob(ctx, company, { command: 'review', repository: job.repository, number: job.number });
   }
 }
 
@@ -3676,6 +3741,10 @@ function extractGitHubCiContextRecords(
     }
 
     if (node.__typename === 'StatusContext') {
+      // The review automation's review status is a review gate, not CI, like its review-policy check.
+      if (node.context === GITHUB_REVIEW_STATUS_CONTEXT) {
+        continue;
+      }
       contexts.push({
         type: 'statusContext',
         ...(typeof node.context === 'string' && node.context.trim()

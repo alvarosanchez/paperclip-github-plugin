@@ -177,7 +177,7 @@ export const manifest: PaperclipPluginManifestV1 = {
       githubReviewAutomationByCompanyId: {
         type: 'object',
         title: 'GitHub Review Automation',
-        description: 'Company id to the review automation that runs the risk-tier script at a pinned commit on webhook events and posts its review-policy check.',
+        description: 'Company id to the review automation that runs the risk-tier script at a pinned commit on webhook events and reports its review policy as the review-policy check, the required-reviews commit status, or both (reviewReport).',
         additionalProperties: {
           type: 'object',
           properties: {
@@ -188,7 +188,8 @@ export const manifest: PaperclipPluginManifestV1 = {
             rulesRef: { type: 'string' },
             typesafeApiKeyRef: COMPANY_SECRET_REF_VALUE_SCHEMA,
             skipPrivateRepositories: { type: 'boolean' },
-            commands: { type: 'array', items: { enum: ['event', 'review', 'issue'] } }
+            commands: { type: 'array', items: { enum: ['event', 'review', 'issue'] } },
+            reviewReport: { enum: ['check', 'both', 'status'] }
           },
           required: ['repositories', 'scriptRef']
         }
