@@ -962,6 +962,9 @@ export async function runGitHubReviewJob(
   if (config.reviewReport === 'status') {
     await retireGitHubReviewPolicyChecks(job.repository, headSha, result.outcome, deps);
   }
+  // A head classified before the risk-tier check was dropped keeps its old run until it is classified
+  // again; the review policy runs far more often (checks, reviews, the sweep), so it retires them too.
+  await retireGitHubRiskTierChecks(job.repository, headSha, deps);
   deps.logger.info('Review automation posted its check.', { ...meta, headSha, report: config.reviewReport });
   if (job.command === 'review' && config.syncMerge && isGitHubSyncPullRequest(config.syncMerge, pullRequest)) {
     await mergeGitHubSyncPullRequest(config, job.repository, pullRequest, deps);
