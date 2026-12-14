@@ -177,7 +177,7 @@ export const manifest: PaperclipPluginManifestV1 = {
       githubReviewAutomationByCompanyId: {
         type: 'object',
         title: 'GitHub Review Automation',
-        description: 'Company id to the review automation that runs the risk-tier script at a pinned commit on webhook events and posts its risk-tier and review-policy checks.',
+        description: 'Company id to the review automation that runs the risk-tier script at a pinned commit on webhook events and posts its review-policy check.',
         additionalProperties: {
           type: 'object',
           properties: {

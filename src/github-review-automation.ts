@@ -1,7 +1,7 @@
 /**
  * Review automation: runs the Micronaut template's `.github/scripts/risk-tier.py` on webhook
- * events, as the template's Actions workflows did, and posts the outcome as the App's own check
- * runs (`risk-tier`, `review-policy`). The script stays the one source of the review logic; the
+ * events, as the template's Actions workflows did, and posts the review policy as the App's own
+ * `review-policy` check run (the classification sets labels and has no check of its own). The script stays the one source of the review logic; the
  * plugin only decides when to run it, gives it the files it reads, and reports what it returned.
  *
  * The script runs at a commit pinned in the config, never at a moving branch, so a template merge
@@ -66,10 +66,14 @@ export const GITHUB_REVIEW_GLOBAL_RULES_PATH = '.github/risk-tiers.global.toml';
 export const GITHUB_REVIEW_REPOSITORY_RULES_PATH = '.github/risk-tiers.toml';
 /** Where read_codeowners looks, relative to the working directory. */
 export const GITHUB_REVIEW_CODEOWNERS_PATHS = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
-export const GITHUB_REVIEW_CHECK_NAMES: Record<'event' | 'review', string> = {
-  event: 'risk-tier',
+export const GITHUB_REVIEW_CHECK_NAMES: Record<'review', string> = {
   review: 'review-policy'
 };
+/**
+ * The check the classification (`event`) posted before review-policy took it over. It posts none now:
+ * the script keeps its summary for review-policy to show. Its open or failed runs are retired.
+ */
+export const GITHUB_RETIRED_RISK_TIER_CHECK = 'risk-tier';
 /** Labels whose change re-classifies a pull request, as the risk-tier workflow filters them. */
 const RECLASSIFYING_LABEL_PREFIXES = ['risk-tier: ', 'ai-use: '];
 const RECLASSIFYING_LABELS = new Set(['type: breaking', 'type: merge-up']);
@@ -192,7 +196,7 @@ export interface GitHubReviewWork {
 
 /**
  * Which script runs a delivery asks for. Check and status events of the App itself are left out,
- * since its own `risk-tier` and `review-policy` checks would otherwise start the policy again.
+ * since its own `review-policy` check would otherwise start the policy again.
  */
 export function describeGitHubReviewWork(
   config: GitHubReviewAutomationConfig,
@@ -609,7 +613,17 @@ export interface GitHubReviewOctokit {
       getCombinedStatusForRef(params: { owner: string; repo: string; ref: string; per_page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
     };
     checks: {
-      listForRef(params: { owner: string; repo: string; ref: string; filter?: 'latest'; per_page?: number; page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      listForRef(params: { owner: string; repo: string; ref: string; check_name?: string; filter?: 'latest'; per_page?: number; page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      update(params: {
+        owner: string;
+        repo: string;
+        check_run_id: number;
+        status: 'completed';
+        conclusion: 'neutral';
+        completed_at: string;
+        output: { title: string; summary: string };
+        headers?: Record<string, string>;
+      }): Promise<unknown>;
       create(params: {
         owner: string;
         repo: string;
@@ -823,13 +837,20 @@ export async function runGitHubReviewJob(
     conclusion: result.outcome.conclusion,
     title: result.outcome.title
   };
-  if (job.command === 'issue' || job.command === 'automerge' || !headSha) {
+  if (job.command === 'event' && headSha) {
+    // The classification has no check of its own: the label is the result, and review-policy, which
+    // runs next, shows why (or why it could not classify) and waits for it.
+    deps.logger.info('Review automation classified the pull request.', { ...meta, headSha });
+    await retireGitHubRiskTierChecks(job.repository, headSha, deps);
+    return result.outcome;
+  }
+  if (job.command !== 'review' || !headSha) {
     deps.logger.info('Review automation ran.', meta);
     return result.outcome;
   }
   await octokit.rest.checks.create({
     ...target,
-    name: GITHUB_REVIEW_CHECK_NAMES[job.command],
+    name: GITHUB_REVIEW_CHECK_NAMES.review,
     head_sha: headSha,
     // A wait stays in progress: as a required check it blocks the merge without showing as failed.
     ...(result.outcome.conclusion === 'pending'
@@ -870,6 +891,46 @@ export async function runGitHubReviewJob(
     });
   }
   return result.outcome;
+}
+
+/**
+ * Completes this App's open or failed `risk-tier` runs on a head as neutral, pointing to review-policy, so
+ * that a check which no longer exists does not read as failed or unfinished CI. Passed runs stay.
+ */
+async function retireGitHubRiskTierChecks(repository: string, headSha: string, deps: GitHubReviewDependencies): Promise<void> {
+  const appSlug = deps.appLogin?.toLowerCase().replace(/\[bot\]$/, '');
+  if (!appSlug) {
+    return;
+  }
+  const target = splitRepository(repository);
+  const { data } = await deps.octokit.rest.checks.listForRef({
+    ...target,
+    ref: headSha,
+    check_name: GITHUB_RETIRED_RISK_TIER_CHECK,
+    per_page: 100,
+    headers: GITHUB_API_HEADERS
+  });
+  const runs = isRecord(data) && Array.isArray(data.check_runs) ? data.check_runs : [];
+  for (const run of runs) {
+    if (!isRecord(run) || typeof run.id !== 'number' || !isRecord(run.app)
+      || asString(run.app.slug)?.toLowerCase() !== appSlug
+      || (run.status === 'completed' && PASSING_CONCLUSIONS.has(asString(run.conclusion) ?? ''))) {
+      continue;
+    }
+    await deps.octokit.rest.checks.update({
+      ...target,
+      check_run_id: run.id,
+      status: 'completed',
+      conclusion: 'neutral',
+      completed_at: new Date().toISOString(),
+      output: {
+        title: 'Replaced by review-policy',
+        summary: 'The risk tier no longer has a check of its own. The `risk-tier:` label is the classification, and the review-policy check shows why the pull request got its tier.'
+      },
+      headers: GITHUB_API_HEADERS
+    });
+    deps.logger.info('Retired an old risk-tier check run.', { repository, headSha, checkRunId: run.id });
+  }
 }
 
 function hasGitHubLabel(item: Record<string, unknown>, name: string): boolean {
