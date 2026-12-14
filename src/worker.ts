@@ -4804,7 +4804,7 @@ const AI_RISK_TIER_MARKER = /<!--\s*ai-risk-tier:[\s\S]*?-->/g;
 
 /**
  * Adds the tier the AI reviewer assessed to an approving review: a visible line, and the marker
- * the risk-tier check applies. Markers the agent wrote itself are removed, so only the tool's
+ * the classification applies. Markers the agent wrote itself are removed, so only the tool's
  * arguments can set one, and only on an approval.
  */
 export function withAiRiskTier(body: string, event: PullRequestReviewEvent, tier?: string, reason?: string): string {

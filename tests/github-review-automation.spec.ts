@@ -209,6 +209,7 @@ function fakeOctokit(
 ) {
   const graphqlCalls: Array<Record<string, unknown>> = [];
   const checks: Array<Record<string, unknown>> = [];
+  const updates: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
   const merges: Array<Record<string, unknown>> = [];
   const deletedRefs: string[] = [];
@@ -254,13 +255,48 @@ function fakeOctokit(
         getCombinedStatusForRef: async () => ({ data: { statuses: ci.statuses ?? [] } })
       },
       checks: {
-        listForRef: async () => ({ data: { check_runs: ci.runs ?? [] } }),
+        listForRef: async (params) => ({
+          data: { check_runs: (ci.runs ?? []).filter((run) => !params.check_name || (run as { name?: string }).name === params.check_name) }
+        }),
+        update: async (params) => { updates.push(params as unknown as Record<string, unknown>); return {}; },
         create: async (params) => { checks.push(params as unknown as Record<string, unknown>); return {}; }
       }
     }
   };
-  return { octokit, checks, reads, merges, deletedRefs, graphqlCalls };
+  return { octokit, checks, updates, reads, merges, deletedRefs, graphqlCalls };
 }
+
+test('the classification posts no check and retires the App\'s open or failed risk-tier runs on the head', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const own = { slug: 'cliponaut' };
+  const { octokit, checks, updates } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] }, {
+    runs: [
+      { id: 1, name: 'risk-tier', status: 'completed', conclusion: 'failure', app: own },
+      { id: 2, name: 'risk-tier', status: 'in_progress', app: own },
+      { id: 3, name: 'risk-tier', status: 'completed', conclusion: 'success', app: own },
+      { id: 4, name: 'risk-tier', status: 'completed', conclusion: 'failure', app: { slug: 'github-actions' } },
+      { id: 5, name: 'build', status: 'completed', conclusion: 'failure', app: own }
+    ]
+  });
+  const outcome = await runGitHubReviewJob(config, { command: 'event', repository: repository.full_name, number: 5, payload: { action: 'synchronize' } }, {
+    octokit,
+    token: 'token',
+    appLogin: 'cliponaut[bot]',
+    logger: { info() {}, warn() {} },
+    loadState: async () => undefined,
+    saveState: async () => {},
+    run: async () => ({ outcome: { conclusion: 'success', title: 'Risk tier T1', summary: 's' }, exitCode: 0, stdout: '', stderr: '' })
+  });
+  assert.equal(outcome?.title, 'Risk tier T1');
+  assert.equal(checks.length, 0);
+  assert.deepEqual(updates.map((update) => update.check_run_id), [1, 2]);
+  assert.equal(updates[0].conclusion, 'neutral');
+  assert.equal((updates[0].output as Record<string, unknown>).title, 'Replaced by review-policy');
+});
 
 test('a job reads the pinned script, the live rules and the base branch files, keeps state and posts a check', async () => {
   clearGitHubReviewFileCache();
