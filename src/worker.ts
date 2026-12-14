@@ -2315,8 +2315,17 @@ const GITHUB_REVIEW_SWEEP_BATCH = 25;
 interface GitHubReviewSweepState {
   /** The report the sweep was done for: a new one sweeps again. */
   report?: string;
+  /** Set once the sweep is no longer cut at the search's 1000 results. */
+  uncapped?: boolean;
   pending: Array<{ repository: string; number: number }>;
 }
+
+/**
+ * Sweeps before the search went past 1000 results covered the newest 1000 open pull requests.
+ * Catching up runs the rest, from a little before that cut, since pull requests opened since
+ * then moved it.
+ */
+const GITHUB_REVIEW_SWEEP_CAPPED_COVERAGE = 900;
 
 /**
  * When the review policy starts being reported as a commit status, open pull requests that get no
@@ -2332,9 +2341,14 @@ export async function runGitHubReviewStatusSweep(ctx: PluginSetupContext, compan
   const scope = { scopeKind: 'company' as const, scopeId: company.companyId, stateKey: GITHUB_REVIEW_SWEEP_STATE_KEY };
   const stored = await ctx.state.get(scope);
   const state: GitHubReviewSweepState = isPlainRecord(stored) && Array.isArray(stored.pending)
-    ? { ...(typeof stored.report === 'string' ? { report: stored.report } : {}), pending: stored.pending as GitHubReviewSweepState['pending'] }
+    ? {
+      ...(typeof stored.report === 'string' ? { report: stored.report } : {}),
+      ...(stored.uncapped === true ? { uncapped: true } : {}),
+      pending: stored.pending as GitHubReviewSweepState['pending']
+    }
     : { pending: [] };
-  if (state.report !== config.reviewReport) {
+  const catchUp = state.report === config.reviewReport && !state.uncapped;
+  if (state.report !== config.reviewReport || catchUp) {
     const octokit = await createGitHubToolOctokit(ctx, company.companyId, { toolName: 'github_review_automation' });
     const found = await collectGitHubReviewSweepTargets(config, async (q, page) => {
       const { data } = await octokit.rest.search.issuesAndPullRequests({
@@ -2347,18 +2361,22 @@ export async function runGitHubReviewStatusSweep(ctx: PluginSetupContext, compan
       });
       return (data.items ?? []) as unknown as Record<string, unknown>[];
     });
+    if (catchUp) {
+      const queued = new Set(state.pending.map((job) => `${job.repository}#${job.number}`));
+      state.pending.push(...found.slice(GITHUB_REVIEW_SWEEP_CAPPED_COVERAGE).filter((job) => !queued.has(`${job.repository}#${job.number}`)));
+    } else {
+      state.pending = found;
+    }
     state.report = config.reviewReport;
-    state.pending = found;
-    ctx.logger.info('Review automation sweeps open pull requests for the review status.', { companyId: company.companyId, count: state.pending.length });
+    state.uncapped = true;
+    ctx.logger.info('Review automation sweeps open pull requests for the review status.', { companyId: company.companyId, count: state.pending.length, found: found.length, catchUp });
+    await ctx.state.set(scope, state);
   }
   if (state.pending.length === 0) {
-    if (state.report !== (isPlainRecord(stored) ? stored.report : undefined)) {
-      await ctx.state.set(scope, state);
-    }
     return;
   }
   const batch = state.pending.slice(0, GITHUB_REVIEW_SWEEP_BATCH);
-  await ctx.state.set(scope, { report: state.report, pending: state.pending.slice(batch.length) });
+  await ctx.state.set(scope, { report: state.report, uncapped: true, pending: state.pending.slice(batch.length) });
   for (const job of batch) {
     enqueueGitHubReviewJob(ctx, company, { command: 'review', repository: job.repository, number: job.number });
   }
