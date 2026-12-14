@@ -185,12 +185,14 @@ export function normalizeGitHubReviewAutomationConfig(value: unknown, label = 'r
   };
 }
 
-/** Search returns at most 1000 results: ten pages of 100. */
+/** Search returns at most 1000 results for a query: ten pages of 100. */
 const GITHUB_REVIEW_SWEEP_PAGES = 10;
 
 /**
- * The open pull requests the automation covers, from the search API: one query per owner of its
- * repository patterns, public repositories only when private ones are skipped.
+ * The open pull requests the automation covers, newest first, from the search API: one query per
+ * owner of its repository patterns, public repositories only when private ones are skipped. The
+ * search sorts by creation, newest first, and stops at 1000 results, so a query that fills all ten
+ * pages goes on with a query for the pull requests created up to the oldest one it saw.
  */
 export async function collectGitHubReviewSweepTargets(
   config: GitHubReviewAutomationConfig,
@@ -199,18 +201,31 @@ export async function collectGitHubReviewSweepTargets(
   const found = new Map<string, { repository: string; number: number }>();
   const owners = [...new Set(config.repositories.map((pattern) => pattern.split('/')[0]))];
   for (const owner of owners) {
-    const query = `is:pr is:open archived:false user:${owner}${config.skipPrivateRepositories ? ' is:public' : ''}`;
-    for (let page = 1; page <= GITHUB_REVIEW_SWEEP_PAGES; page += 1) {
-      const items = await search(query, page);
-      for (const item of items) {
-        const repository = (asString(item.repository_url) ?? '').replace(/^.*\/repos\//, '').toLowerCase();
-        if (typeof item.number === 'number' && matchesGitHubReviewRepository(config, repository)) {
-          found.set(`${repository}#${item.number}`, { repository, number: item.number });
+    const base = `is:pr is:open archived:false user:${owner}${config.skipPrivateRepositories ? ' is:public' : ''}`;
+    let createdUpTo: string | undefined;
+    for (;;) {
+      const query = createdUpTo ? `${base} created:<=${createdUpTo}` : base;
+      let oldest: string | undefined;
+      let full = true;
+      for (let page = 1; page <= GITHUB_REVIEW_SWEEP_PAGES; page += 1) {
+        const items = await search(query, page);
+        for (const item of items) {
+          const repository = (asString(item.repository_url) ?? '').replace(/^.*\/repos\//, '').toLowerCase();
+          if (typeof item.number === 'number' && matchesGitHubReviewRepository(config, repository)) {
+            found.set(`${repository}#${item.number}`, { repository, number: item.number });
+          }
+          oldest = asString(item.created_at) ?? oldest;
+        }
+        if (items.length < 100) {
+          full = false;
+          break;
         }
       }
-      if (items.length < 100) {
+      // A full window whose oldest pull request is where it started would repeat itself forever.
+      if (!full || !oldest || oldest === createdUpTo) {
         break;
       }
+      createdUpTo = oldest.replace(/\.\d+Z$/, 'Z');
     }
   }
   return [...found.values()];

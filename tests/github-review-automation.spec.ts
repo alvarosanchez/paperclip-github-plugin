@@ -372,6 +372,38 @@ test('the sweep lists the open pull requests of the covered repositories, page b
   assert.ok(targets.every((target) => target.repository === 'micronaut-projects/micronaut-core'));
 });
 
+test('the sweep goes past the search\'s 1000 results with a query for older pull requests', async () => {
+  const queries: string[] = [];
+  const core = 'https://api.github.com/repos/micronaut-projects/micronaut-core';
+  // 1250 open pull requests, newest first, created one second apart.
+  const all = Array.from({ length: 1250 }, (_, index) => ({
+    number: 1250 - index,
+    repository_url: core,
+    created_at: new Date(Date.UTC(2026, 0, 1) + (1250 - index) * 1000).toISOString().replace('.000Z', 'Z')
+  }));
+  const targets = await collectGitHubReviewSweepTargets({ ...config, repositories: ['micronaut-projects/micronaut-core'] }, async (query, page) => {
+    queries.push(`${query}|${page}`);
+    const upTo = /created:<=(\S+)/.exec(query)?.[1];
+    const window = upTo ? all.filter((item) => item.created_at <= upTo) : all;
+    return window.slice((page - 1) * 100, page * 100);
+  });
+  assert.equal(targets.length, 1250);
+  assert.equal(queries.length, 13);
+  assert.equal(queries[10], `is:pr is:open archived:false user:micronaut-projects is:public created:<=${all[999].created_at}|1`);
+});
+
+test('the sweep stops when a full window does not reach older pull requests', async () => {
+  let calls = 0;
+  const same = Array.from({ length: 100 }, (_, index) => ({
+    number: index + 1, repository_url: 'https://api.github.com/repos/micronaut-projects/micronaut-core', created_at: '2026-01-01T00:00:00Z'
+  }));
+  await collectGitHubReviewSweepTargets({ ...config, repositories: ['micronaut-projects/micronaut-core'] }, async () => {
+    calls += 1;
+    return same;
+  });
+  assert.equal(calls, 20);
+});
+
 test('the outcome carries the status line and the comment the review command asks for', () => {
   const outcome = readGitHubReviewOutcome('review', 1, JSON.stringify({ conclusion: 'pending', title: 'T', summary: 'S', description: 'D', comment: null }), '', '');
   assert.equal(outcome.description, 'D');
