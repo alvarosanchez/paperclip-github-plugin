@@ -1404,13 +1404,31 @@ export function readGitHubAppVerdict(
   return verdict;
 }
 
+/** The body a review starts with when the AI reviewer gives up on a commit; the review policy reads it. */
+export const GITHUB_UNFINISHED_REVIEW = 'AI review could not finish';
+
+/**
+ * Whether the App gave up on a commit: a comment-only review of it that starts with
+ * GITHUB_UNFINISHED_REVIEW (its review budget was used, or every review run failed). The review
+ * policy then hands the commit to maintainers.
+ */
+export function gitHubAppGaveUpOn(reviews: unknown[], appLogin: string, headSha: string): boolean {
+  return reviews.filter(isRecord).some((review) => {
+    const login = isRecord(review.user) ? asString(review.user.login)?.toLowerCase() : undefined;
+    return login === appLogin.toLowerCase()
+      && asString(review.state)?.toUpperCase() === 'COMMENTED'
+      && asString(review.commit_id)?.toLowerCase() === headSha
+      && (asString(review.body) ?? '').startsWith(GITHUB_UNFINISHED_REVIEW);
+  });
+}
+
 export function matchesGitHubMarkReadyBase(config: GitHubMarkReadyConfig, baseRef: string | undefined): boolean {
   return baseRef !== undefined && config.baseBranches.some((pattern) => new RegExp(`^(?:${pattern})$`).test(baseRef));
 }
 
 /**
- * Marks a draft ready for review when the App's last verdict approves its head commit and it targets
- * a release branch. Never converts anything to draft. Shadow mode only logs. A refused call is
+ * Marks a draft ready for review when the App's last verdict approves its head commit, or the App gave
+ * up on that commit (see gitHubAppGaveUpOn), and it targets a release branch. Never converts anything to draft. Shadow mode only logs. A refused call is
  * logged and the draft stays as it is, so the author can still mark it ready.
  */
 export async function markGitHubPullRequestReadyIfApproved(
@@ -1440,7 +1458,11 @@ export async function markGitHubPullRequestReadyIfApproved(
     }
   }
   const verdict = readGitHubAppVerdict(reviews, deps.appLogin);
-  if (!headSha || verdict?.state !== 'APPROVED' || verdict.commitId !== headSha) {
+  // A head the App gave up on goes to maintainers, who need CI: it is marked ready too, unless the
+  // App's verdict on that same head asks for changes.
+  const gaveUp = Boolean(headSha) && gitHubAppGaveUpOn(reviews, deps.appLogin, headSha!)
+    && !(verdict?.state === 'CHANGES_REQUESTED' && verdict.commitId === headSha);
+  if (!headSha || ((verdict?.state !== 'APPROVED' || verdict.commitId !== headSha) && !gaveUp)) {
     return 'not approved';
   }
   if (config.mode === 'shadow') {
@@ -1461,6 +1483,6 @@ export async function markGitHubPullRequestReadyIfApproved(
     });
     return 'skipped';
   }
-  deps.logger.info('Draft pull request marked ready for review after the App approved it.', meta);
+  deps.logger.info('Draft pull request marked ready for review after the App approved it or gave up on it.', { ...meta, gaveUp });
   return 'marked ready';
 }

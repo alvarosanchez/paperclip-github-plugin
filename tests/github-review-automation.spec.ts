@@ -756,6 +756,26 @@ test('shadow mode only logs; stacked drafts, older approvals and change requests
   }
 });
 
+test('a draft whose head the App gave up on is marked ready, unless it asked for changes on that head', async () => {
+  const config = { mode: 'enforce' as const, baseBranches: GITHUB_MARK_READY_DEFAULT_BASE_BRANCHES };
+  const gaveUp = { user: { login: 'cliponaut[bot]' }, state: 'COMMENTED', commit_id: 'head',
+    body: 'AI review could not finish: this pull request had its 4 AI reviews, so a maintainer decides.' };
+  const cases: Array<[string, unknown[], string]> = [
+    ['budget used after approvals of older commits', [{ user: { login: 'cliponaut[bot]' }, state: 'APPROVED', commit_id: 'older' }, gaveUp], 'marked ready'],
+    ['gave up after a change request on an older commit', [{ user: { login: 'cliponaut[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'older' }, gaveUp], 'marked ready'],
+    ['changes requested on the head', [gaveUp, { user: { login: 'cliponaut[bot]' }, state: 'CHANGES_REQUESTED', commit_id: 'head' }], 'not approved'],
+    ['gave up on an older commit', [{ ...gaveUp, commit_id: 'older' }], 'not approved'],
+    ['an ordinary comment', [{ ...gaveUp, body: 'Thanks, fixed.' }], 'not approved'],
+    ['someone else', [{ ...gaveUp, user: { login: 'someone' } }], 'not approved']
+  ];
+  for (const [name, reviews, expected] of cases) {
+    const { octokit, graphqlCalls } = fakeOctokit({}, {}, { reviews });
+    const result = await markGitHubPullRequestReadyIfApproved(config, 'micronaut-projects/micronaut-core', draft(), markReadyDeps(octokit));
+    assert.equal(result, expected, name);
+    assert.equal(graphqlCalls.length, expected === 'marked ready' ? 1 : 0, name);
+  }
+});
+
 test('a refused mark-ready call leaves the draft and is logged', async () => {
   const logs: string[] = [];
   const { octokit } = fakeOctokit({}, {}, {
