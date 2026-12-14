@@ -448,6 +448,30 @@ test('the classification posts no check and retires the App\'s open or failed ri
   assert.equal((updates[0].output as Record<string, unknown>).title, 'Replaced by review-policy');
 });
 
+test('a review run retires the App\'s failed risk-tier runs on the head too', async () => {
+  clearGitHubReviewFileCache();
+  const template = 'micronaut-projects/micronaut-project-template';
+  const own = { slug: 'cliponaut' };
+  const { octokit, checks, updates } = fakeOctokit({
+    [`${template}@${SHA}:.github/scripts/risk-tier.py`]: 'script',
+    [`${template}@master:.github/risk-tiers.global.toml`]: 'global'
+  }, { number: 5, state: 'open', head: { sha: 'head' }, base: { sha: 'base' }, labels: [] }, {
+    runs: [{ id: 1, name: 'risk-tier', status: 'completed', conclusion: 'failure', app: own }]
+  });
+  await runGitHubReviewJob(config, { command: 'review', repository: repository.full_name, number: 5 }, {
+    octokit,
+    token: 'token',
+    appLogin: 'cliponaut[bot]',
+    logger: { info() {}, warn() {} },
+    loadState: async () => undefined,
+    saveState: async () => {},
+    run: async () => ({ outcome: { conclusion: 'pending', title: 'T1 needs one approval', summary: 's' }, exitCode: 0, stdout: '', stderr: '' })
+  });
+  assert.equal(checks.length, 1);
+  assert.deepEqual(updates.map((update) => update.check_run_id), [1]);
+  assert.equal((updates[0].output as Record<string, unknown>).title, 'Replaced by review-policy');
+});
+
 test('a job reads the pinned script, the live rules and the base branch files, keeps state and posts a check', async () => {
   clearGitHubReviewFileCache();
   const template = 'micronaut-projects/micronaut-project-template';
