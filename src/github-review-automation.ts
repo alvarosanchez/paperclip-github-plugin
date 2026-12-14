@@ -39,7 +39,16 @@ export interface GitHubReviewAutomationConfig {
   syncMerge?: GitHubSyncMergeConfig;
   /** Marks draft pull requests ready for review once the App's review approved their head. */
   markReady?: GitHubMarkReadyConfig;
+  /**
+   * How the review policy is reported: `check` (the `review-policy` check run, the default), `both`
+   * (also the `required-reviews` commit status, while the rulesets move to it) or `status` (only the
+   * status; the App's open `review-policy` runs are retired). A pending status reads as a gate, where
+   * an in-progress check run read as a job still running.
+   */
+  reviewReport: GitHubReviewReport;
 }
+
+export type GitHubReviewReport = 'check' | 'both' | 'status';
 
 export interface GitHubMarkReadyConfig {
   /** `shadow` only logs which pull requests it would mark ready; `enforce` marks them. */
@@ -74,6 +83,14 @@ export const GITHUB_REVIEW_CHECK_NAMES: Record<'review', string> = {
  * the script keeps its summary for review-policy to show. Its open or failed runs are retired.
  */
 export const GITHUB_RETIRED_RISK_TIER_CHECK = 'risk-tier';
+/** The commit status the review policy is reported as, which the rulesets require from the App. */
+export const GITHUB_REVIEW_STATUS_CONTEXT = 'required-reviews';
+/** GitHub cuts commit status descriptions at 140 characters. */
+const STATUS_DESCRIPTION_LIMIT = 140;
+/** Marks the one comment the review policy keeps on a pull request, edited in place. */
+export const GITHUB_REVIEW_COMMENT_MARKER = '<!-- cliponaut:review-policy -->';
+/** The state file the App keeps the id of that comment in, beside the script's own files. */
+const REVIEW_COMMENT_STATE_FILE = 'review-comment.json';
 /** Labels whose change re-classifies a pull request, as the risk-tier workflow filters them. */
 const RECLASSIFYING_LABEL_PREFIXES = ['risk-tier: ', 'ai-use: '];
 const RECLASSIFYING_LABELS = new Set(['type: breaking', 'type: merge-up']);
@@ -163,8 +180,40 @@ export function normalizeGitHubReviewAutomationConfig(value: unknown, label = 'r
     skipPrivateRepositories: value.skipPrivateRepositories !== false,
     commands,
     ...(syncMerge ? { syncMerge } : {}),
-    ...(markReady ? { markReady } : {})
+    ...(markReady ? { markReady } : {}),
+    reviewReport: value.reviewReport === 'both' || value.reviewReport === 'status' ? value.reviewReport : 'check'
   };
+}
+
+/** Search returns at most 1000 results: ten pages of 100. */
+const GITHUB_REVIEW_SWEEP_PAGES = 10;
+
+/**
+ * The open pull requests the automation covers, from the search API: one query per owner of its
+ * repository patterns, public repositories only when private ones are skipped.
+ */
+export async function collectGitHubReviewSweepTargets(
+  config: GitHubReviewAutomationConfig,
+  search: (query: string, page: number) => Promise<Record<string, unknown>[]>
+): Promise<Array<{ repository: string; number: number }>> {
+  const found = new Map<string, { repository: string; number: number }>();
+  const owners = [...new Set(config.repositories.map((pattern) => pattern.split('/')[0]))];
+  for (const owner of owners) {
+    const query = `is:pr is:open archived:false user:${owner}${config.skipPrivateRepositories ? ' is:public' : ''}`;
+    for (let page = 1; page <= GITHUB_REVIEW_SWEEP_PAGES; page += 1) {
+      const items = await search(query, page);
+      for (const item of items) {
+        const repository = (asString(item.repository_url) ?? '').replace(/^.*\/repos\//, '').toLowerCase();
+        if (typeof item.number === 'number' && matchesGitHubReviewRepository(config, repository)) {
+          found.set(`${repository}#${item.number}`, { repository, number: item.number });
+        }
+      }
+      if (items.length < 100) {
+        break;
+      }
+    }
+  }
+  return [...found.values()];
 }
 
 export function matchesGitHubReviewRepository(config: GitHubReviewAutomationConfig, repository: string): boolean {
@@ -283,6 +332,10 @@ export function describeGitHubReviewWork(
     } : undefined;
   }
   if (event === 'status') {
+    if (payload.context === GITHUB_REVIEW_STATUS_CONTEXT) {
+      // The App's own review status: running the policy again would only post it again.
+      return undefined;
+    }
     const headSha = asString(payload.sha);
     const state = asString(payload.state);
     // A pending status cannot make the policy pass or fail any differently: wait for its result.
@@ -300,6 +353,10 @@ export interface GitHubReviewOutcome {
   conclusion: 'success' | 'failure' | 'neutral' | 'pending';
   title: string;
   summary: string;
+  /** The review command's one line for the commit status. */
+  description?: string;
+  /** The comment the review command wants on the pull request; null removes the App's earlier one. */
+  comment?: string | null;
 }
 
 const CHECK_SUMMARY_LIMIT = 60_000;
@@ -320,10 +377,13 @@ export function readGitHubReviewOutcome(
         ? parsed.conclusion
         : undefined;
       if (conclusion) {
+        const description = asString(parsed.description);
         return {
           conclusion,
           title: asString(parsed.title) ?? defaultTitle(command, conclusion),
-          summary: (asString(parsed.summary) ?? stepSummary).slice(0, CHECK_SUMMARY_LIMIT)
+          summary: (asString(parsed.summary) ?? stepSummary).slice(0, CHECK_SUMMARY_LIMIT),
+          ...(description ? { description } : {}),
+          ...('comment' in parsed ? { comment: typeof parsed.comment === 'string' && parsed.comment.trim() ? parsed.comment : null } : {})
         };
       }
     } catch {
@@ -605,12 +665,25 @@ export interface GitHubReviewOctokit {
     };
     issues: {
       get(params: { owner: string; repo: string; issue_number: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      createComment(params: { owner: string; repo: string; issue_number: number; body: string; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      updateComment(params: { owner: string; repo: string; comment_id: number; body: string; headers?: Record<string, string> }): Promise<unknown>;
+      deleteComment(params: { owner: string; repo: string; comment_id: number; headers?: Record<string, string> }): Promise<unknown>;
     };
     repos: {
       getContent(params: { owner: string; repo: string; path: string; ref?: string; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       listPullRequestsAssociatedWithCommit(params: { owner: string; repo: string; commit_sha: string; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       getBranchRules(params: { owner: string; repo: string; branch: string; per_page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
       getCombinedStatusForRef(params: { owner: string; repo: string; ref: string; per_page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
+      createCommitStatus(params: {
+        owner: string;
+        repo: string;
+        sha: string;
+        state: 'pending' | 'success' | 'failure' | 'error';
+        context: string;
+        description: string;
+        target_url?: string;
+        headers?: Record<string, string>;
+      }): Promise<unknown>;
     };
     checks: {
       listForRef(params: { owner: string; repo: string; ref: string; check_name?: string; filter?: 'latest'; per_page?: number; page?: number; headers?: Record<string, string> }): Promise<{ data: unknown }>;
@@ -619,7 +692,7 @@ export interface GitHubReviewOctokit {
         repo: string;
         check_run_id: number;
         status: 'completed';
-        conclusion: 'neutral';
+        conclusion: 'neutral' | 'success';
         completed_at: string;
         output: { title: string; summary: string };
         headers?: Record<string, string>;
@@ -848,19 +921,33 @@ export async function runGitHubReviewJob(
     deps.logger.info('Review automation ran.', meta);
     return result.outcome;
   }
-  await octokit.rest.checks.create({
-    ...target,
-    name: GITHUB_REVIEW_CHECK_NAMES.review,
-    head_sha: headSha,
-    // A wait stays in progress: as a required check it blocks the merge without showing as failed.
-    ...(result.outcome.conclusion === 'pending'
-      ? { status: 'in_progress' as const }
-      : { status: 'completed' as const, conclusion: result.outcome.conclusion, completed_at: new Date().toISOString() }),
-    output: { title: result.outcome.title.slice(0, 200), summary: result.outcome.summary || result.outcome.title },
-    headers: GITHUB_API_HEADERS
-  });
-  deps.logger.info('Review automation posted its check.', { ...meta, headSha });
   const pullRequest = event.pull_request as Record<string, unknown>;
+  if (config.reviewReport !== 'status') {
+    await octokit.rest.checks.create({
+      ...target,
+      name: GITHUB_REVIEW_CHECK_NAMES.review,
+      head_sha: headSha,
+      // A wait stays in progress: as a required check it blocks the merge without showing as failed.
+      ...(result.outcome.conclusion === 'pending'
+        ? { status: 'in_progress' as const }
+        : { status: 'completed' as const, conclusion: result.outcome.conclusion, completed_at: new Date().toISOString() }),
+      output: { title: result.outcome.title.slice(0, 200), summary: result.outcome.summary || result.outcome.title },
+      headers: GITHUB_API_HEADERS
+    });
+  }
+  let commentUrl: string | undefined;
+  if (config.reviewReport !== 'check') {
+    const kept = await syncGitHubReviewComment(job.repository, job.number, result.outcome, result.state ?? state ?? {}, deps);
+    commentUrl = kept.url;
+    if (kept.state) {
+      await deps.saveState(stateKey, kept.state);
+    }
+    await postGitHubReviewStatus(job.repository, headSha, result.outcome, commentUrl ?? asString(pullRequest.html_url), deps);
+  }
+  if (config.reviewReport === 'status') {
+    await retireGitHubReviewPolicyChecks(job.repository, headSha, result.outcome, deps);
+  }
+  deps.logger.info('Review automation posted its check.', { ...meta, headSha, report: config.reviewReport });
   if (job.command === 'review' && config.syncMerge && isGitHubSyncPullRequest(config.syncMerge, pullRequest)) {
     await mergeGitHubSyncPullRequest(config, job.repository, pullRequest, deps);
   } else if (job.command === 'review' && config.commands.includes('automerge') && hasGitHubLabel(pullRequest, T0_LABEL)) {
@@ -930,6 +1017,166 @@ async function retireGitHubRiskTierChecks(repository: string, headSha: string, d
       headers: GITHUB_API_HEADERS
     });
     deps.logger.info('Retired an old risk-tier check run.', { repository, headSha, checkRunId: run.id });
+  }
+}
+
+/** The commit status state for a review outcome: a wait is pending, and only a failure is red. */
+function getGitHubReviewStatusState(outcome: GitHubReviewOutcome): 'pending' | 'success' | 'failure' {
+  return outcome.conclusion === 'pending' ? 'pending' : outcome.conclusion === 'failure' ? 'failure' : 'success';
+}
+
+function getGitHubReviewStatusDescription(outcome: GitHubReviewOutcome): string {
+  const text = (outcome.description ?? outcome.title).replace(/\s+/g, ' ').trim();
+  return text.length <= STATUS_DESCRIPTION_LIMIT ? text : `${text.slice(0, STATUS_DESCRIPTION_LIMIT - 1).trimEnd()}…`;
+}
+
+/**
+ * Posts the review policy as the `required-reviews` commit status, unless the head already carries
+ * the same state and description from the App: every post adds an entry, and GitHub keeps at most
+ * 1000 per commit and context.
+ */
+async function postGitHubReviewStatus(
+  repository: string,
+  headSha: string,
+  outcome: GitHubReviewOutcome,
+  targetUrl: string | undefined,
+  deps: GitHubReviewDependencies
+): Promise<void> {
+  const target = splitRepository(repository);
+  const state = getGitHubReviewStatusState(outcome);
+  const description = getGitHubReviewStatusDescription(outcome);
+  const { data } = await deps.octokit.rest.repos.getCombinedStatusForRef({ ...target, ref: headSha, per_page: 100, headers: GITHUB_API_HEADERS });
+  const statuses = isRecord(data) && Array.isArray(data.statuses) ? data.statuses : [];
+  const current = statuses.find((status) => isRecord(status) && status.context === GITHUB_REVIEW_STATUS_CONTEXT);
+  if (isRecord(current) && current.state === state && current.description === description
+    && (targetUrl === undefined || current.target_url === targetUrl)) {
+    return;
+  }
+  await deps.octokit.rest.repos.createCommitStatus({
+    ...target,
+    sha: headSha,
+    state,
+    context: GITHUB_REVIEW_STATUS_CONTEXT,
+    description,
+    ...(targetUrl ? { target_url: targetUrl } : {}),
+    headers: GITHUB_API_HEADERS
+  });
+}
+
+/**
+ * Keeps the review policy's one comment on a pull request in step with what the script asks for:
+ * created or edited when it has something a person should read, deleted when it no longer does. An
+ * older script that says nothing about comments leaves it alone. Returns the comment's link and the
+ * state to keep, when that changed.
+ */
+async function syncGitHubReviewComment(
+  repository: string,
+  number: number,
+  outcome: GitHubReviewOutcome,
+  state: Record<string, string>,
+  deps: GitHubReviewDependencies
+): Promise<{ url?: string; state?: Record<string, string> }> {
+  if (outcome.comment === undefined) {
+    return {};
+  }
+  const target = splitRepository(repository);
+  let kept: { id?: number; url?: string; body?: string } = {};
+  try {
+    const parsed = JSON.parse(state[REVIEW_COMMENT_STATE_FILE] ?? '{}') as Record<string, unknown>;
+    kept = {
+      ...(typeof parsed.id === 'number' ? { id: parsed.id } : {}),
+      ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}),
+      ...(typeof parsed.body === 'string' ? { body: parsed.body } : {})
+    };
+  } catch {
+    kept = {};
+  }
+  const withState = (value: { id?: number; url?: string; body?: string } | undefined) => {
+    const next = { ...state };
+    if (value) {
+      next[REVIEW_COMMENT_STATE_FILE] = JSON.stringify(value);
+    } else {
+      delete next[REVIEW_COMMENT_STATE_FILE];
+    }
+    return next;
+  };
+  const isGone = (error: unknown) => isNotFound(error);
+  if (outcome.comment === null) {
+    if (kept.id === undefined) {
+      return {};
+    }
+    try {
+      await deps.octokit.rest.issues.deleteComment({ ...target, comment_id: kept.id, headers: GITHUB_API_HEADERS });
+    } catch (error) {
+      if (!isGone(error)) {
+        throw error;
+      }
+    }
+    return { state: withState(undefined) };
+  }
+  const body = `${GITHUB_REVIEW_COMMENT_MARKER}\n${outcome.comment}`;
+  if (kept.id !== undefined && kept.body === body) {
+    return { url: kept.url };
+  }
+  if (kept.id !== undefined) {
+    try {
+      await deps.octokit.rest.issues.updateComment({ ...target, comment_id: kept.id, body, headers: GITHUB_API_HEADERS });
+      return { url: kept.url, state: withState({ ...kept, body }) };
+    } catch (error) {
+      if (!isGone(error)) {
+        throw error;
+      }
+    }
+  }
+  const { data } = await deps.octokit.rest.issues.createComment({ ...target, issue_number: number, body, headers: GITHUB_API_HEADERS });
+  const id = isRecord(data) && typeof data.id === 'number' ? data.id : undefined;
+  const url = isRecord(data) ? asString(data.html_url) : undefined;
+  return { ...(url ? { url } : {}), state: withState(id !== undefined ? { id, ...(url ? { url } : {}), body } : undefined) };
+}
+
+/**
+ * Once the review policy is a status, completes the App's `review-policy` runs on the head that are
+ * still open or did not pass, so the old check neither keeps a job looking unfinished nor reads as
+ * failed. A run completes as success when the policy is met, and as neutral otherwise: the rulesets
+ * no longer require it, and the status carries the wait.
+ */
+async function retireGitHubReviewPolicyChecks(
+  repository: string,
+  headSha: string,
+  outcome: GitHubReviewOutcome,
+  deps: GitHubReviewDependencies
+): Promise<void> {
+  const appSlug = deps.appLogin?.toLowerCase().replace(/\[bot\]$/, '');
+  if (!appSlug) {
+    return;
+  }
+  const target = splitRepository(repository);
+  const { data } = await deps.octokit.rest.checks.listForRef({
+    ...target,
+    ref: headSha,
+    check_name: GITHUB_REVIEW_CHECK_NAMES.review,
+    per_page: 100,
+    headers: GITHUB_API_HEADERS
+  });
+  const runs = isRecord(data) && Array.isArray(data.check_runs) ? data.check_runs : [];
+  for (const run of runs) {
+    if (!isRecord(run) || typeof run.id !== 'number' || !isRecord(run.app)
+      || asString(run.app.slug)?.toLowerCase() !== appSlug
+      || (run.status === 'completed' && PASSING_CONCLUSIONS.has(asString(run.conclusion) ?? ''))) {
+      continue;
+    }
+    await deps.octokit.rest.checks.update({
+      ...target,
+      check_run_id: run.id,
+      status: 'completed',
+      conclusion: outcome.conclusion === 'success' ? 'success' : 'neutral',
+      completed_at: new Date().toISOString(),
+      output: {
+        title: `Replaced by the ${GITHUB_REVIEW_STATUS_CONTEXT} status`,
+        summary: `The review policy is reported as the \`${GITHUB_REVIEW_STATUS_CONTEXT}\` commit status now, which shows what it waits for.`
+      },
+      headers: GITHUB_API_HEADERS
+    });
   }
 }
 
