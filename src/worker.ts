@@ -61,7 +61,6 @@ import {
   GitHubReviewQueue,
   normalizeGitHubReviewAutomationConfig,
   collectGitHubReviewSweepTargets,
-  GITHUB_UNFINISHED_REVIEW,
   resolveGitHubReviewHeadPullRequests,
   runGitHubReviewJob,
   type GitHubReviewAutomationConfig,
@@ -2644,6 +2643,8 @@ async function hasGitHubAppActedOnItem(
   }
 }
 
+/** The body a review starts with when the AI reviewer gives up on a commit; the review policy reads it. */
+const GITHUB_UNFINISHED_REVIEW = 'AI review could not finish';
 
 /**
  * Tells people on GitHub that the plugin gave up on a wake that failed on every attempt, so the item
