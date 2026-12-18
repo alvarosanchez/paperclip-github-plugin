@@ -46,7 +46,7 @@
     "react": "^19.3.1"
   },
   "devDependencies": {
-    "@types/node": "24.13.5",
+    "@types/node": "24.19.5",
     "@types/react": "19.3.4",
     "esbuild": "0.28.2",
     "tsx": "4.23.16",
